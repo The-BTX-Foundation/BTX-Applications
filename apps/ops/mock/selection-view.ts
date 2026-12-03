@@ -174,3 +174,25 @@ export const SL_VIEW_STRESS: SelectionView = { ...SL_VIEW_MEETING, rows: buildRo
 
 /** Nobody has applied yet. */
 export const SL_VIEW_EMPTY: SelectionView = { ...SL_VIEW_TODAY, cycle: { ...SL_CYCLE, total: 0 }, meeting: null };
+
+/** The main award the partial state starts with (Jalen Thomas, Legacy, recorded 7:04 PM). */
+const PARTIAL_MAIN: SlAward = {
+  id: 'mock-award-main',
+  applicationId: 'mock-APP-2026-00003',
+  code: 'APP-2026-00003',
+  name: 'Jalen Thomas',
+  kind: 'main',
+  awardName: 'Legacy',
+  amountCents: 250_000,
+  decidedAt: '2026-11-25T00:04:00.000Z',
+  letterDone: false,
+};
+
+/** Released at 7:10 PM: 18 of the 21 decision emails went out and 3 didn't (?demo=partial, the resend button). */
+export const SL_VIEW_PARTIAL: SelectionView = {
+  ...SL_VIEW_MEETING,
+  now: '2026-11-25T00:12:00.000Z',
+  cycle: { ...SL_CYCLE, releasedAt: '2026-11-25T00:10:00.000Z' },
+  awards: [PARTIAL_MAIN],
+  emails: { state: 'sent', sent: 18, skipped: 0, failed: 3, failedIds: ['mock-APP-2026-00008', 'mock-APP-2026-00013', 'mock-APP-2026-00019'], unsure: 0, inProgress: 0 },
+};

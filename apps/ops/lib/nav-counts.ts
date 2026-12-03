@@ -4,13 +4,17 @@ import { hasSupabaseEnv } from '@btx/data';
 import { readRows, whoAmI } from './daily-db';
 import { safe } from './daily-load';
 import { easternDay, scoringTodo, sidebarCounts } from './daily-tasks';
-import { availabilityRow } from './availability-today';
+import { availabilityRow, requestCycle } from './availability-today';
 
-export async function loadNavCounts(): Promise<Record<string, number | string> | undefined> {
+/** The sidebar's live data: the gold counts and the published cycle's term (null = none, the entry reads plain "Cycle"). */
+export type NavLive = { counts: Record<string, number | string>; cycleTerm: string | null };
+
+// Loads the counts and, from the same cycles read (no extra round trip), the published cycle's name for the Cycle entry.
+export async function loadNavCounts(): Promise<NavLive | undefined> {
   if (!hasSupabaseEnv()) return undefined;
   try {
     const who = await whoAmI();
-    if (!who) return {};
+    if (!who) return { counts: {}, cycleTerm: null };
     const [mine, assignees, unread, bookings, pairings, scores, cycles, prefs, slots] = await Promise.all([
       safe(readRows('tasks', 'id, area, status, assignee_group', { eq: { archived: false } })),
       safe(readRows('task_assignees', 'task_id', { eq: { user_id: who.id } })),
@@ -18,7 +22,7 @@ export async function loadNavCounts(): Promise<Record<string, number | string> |
       safe(readRows('bookings', 'application_id, slot_id, status', { eq: { status: 'active' } })),
       safe(readRows('interview_pairings', 'slot_id, interviewer_a, interviewer_b')),
       safe(readRows('scores', 'application_id, scorer_id, published', { eq: { scorer_id: who.id } })),
-      safe(readRows('cycles', 'id, status, interview_start, interview_end, closes_at, created_at', { order: ['created_at', false] })),
+      safe(readRows('cycles', 'id, term, status, interview_start, interview_end, closes_at, created_at', { order: ['created_at', false] })),
       // Not safe(): a failed read means no availability request (null), the same as Today, and the other counts stay.
       readRows('board_interview_prefs', 'cycle_id, availability_sent_at', { eq: { user_id: who.id } }).catch(() => null),
       safe(readRows('interview_slots', 'id, starts_at')),
@@ -30,7 +34,9 @@ export async function loadNavCounts(): Promise<Record<string, number | string> |
     const mineByArea: Record<string, number> = {};
     for (const t of open) mineByArea[String(t.area)] = (mineByArea[String(t.area)] ?? 0) + 1;
     // The Today page's "Give your interview availability" item counts too, so the pill matches the page.
-    const cycle = cycles.find((c) => c.status === 'published') ?? cycles[0];
+    // Published cycles only (the Availability page's own picker): with none published there is nothing to ask for.
+    const cycle = requestCycle(cycles);
+    const term = cycle && typeof cycle.term === 'string' && cycle.term.trim() ? cycle.term.trim() : null;
     const sent = cycle && prefs ? prefs.find((p) => String(p.cycle_id) === String(cycle.id)) : undefined;
     const ask = cycle && prefs
       ? availabilityRow({
@@ -39,13 +45,14 @@ export async function loadNavCounts(): Promise<Record<string, number | string> |
           today: easternDay(now),
         })
       : null;
-    return sidebarCounts({
+    const counts = sidebarCounts({
       mineOpen: open.length + (ask ? 1 : 0),
       unread: unread.reduce((s, u) => s + Number(u.unread ?? 0), 0),
       mineByArea,
       scoringTodo: scoringTodo(who.id, bookings, pairings, scores, started),
     });
+    return { counts, cycleTerm: term };
   } catch {
-    return {};
+    return { counts: {}, cycleTerm: null };
   }
 }

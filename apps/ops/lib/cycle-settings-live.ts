@@ -9,6 +9,7 @@
 // Each failure logs one server line with the table and the error code only (never the message, which can quote rows).
 import type { CycleRow } from './cycle-settings';
 import { capsFor, hasOpened } from './cycle-settings-rows';
+import { cycleApplicationCount, type CountClient } from './cycle-settings-count';
 import type { CycleSettingsView } from './cycle-settings-view';
 import { easternDay } from './refresh-time';
 import { sessionClient } from './supabase-server';
@@ -19,8 +20,9 @@ export type CycleSettingsReader = {
   role: () => Promise<string | null>;
   /** The cycle with this id, else the published one, else the newest draft (null when there is none). */
   cycle: (id: string | null) => Promise<CycleRow | null>;
-  /** Submitted applications in the cycle: the applications_select_staff rule shows staff only submitted rows. */
-  applications: (cycleId: string) => Promise<number>;
+  /** Applications in the cycle: every status for an admin once migration 20261203120100 is in (lib/cycle-settings-count.ts),
+   * else the submitted ones (the applications_select_staff rule shows staff only those). Throws when no count came back. */
+  applications: (cycleId: string, admin: boolean) => Promise<number>;
   /** Active interview bookings in the cycle. */
   booked: (cycleId: string) => Promise<number>;
   /** The term of another published cycle, or null. */
@@ -68,10 +70,7 @@ export const sessionCycleReader: CycleSettingsReader = {
     const rows = Array.isArray(r.data) ? (r.data as CycleRow[]) : [];
     return rows[0] ?? null;
   },
-  applications: async (cycleId) => {
-    const r = await run((await client()).from('applications').select('id', { count: 'exact', head: true }).eq('cycle_id', cycleId));
-    return r.count ?? 0;
-  },
+  applications: async (cycleId, admin) => (await cycleApplicationCount((await client()) as unknown as CountClient, cycleId, admin)).count,
   booked: async (cycleId) => {
     const r = await run((await client()).from('bookings').select('id, interview_slots!inner(cycle_id)', { count: 'exact', head: true }).eq('status', 'active').eq('interview_slots.cycle_id', cycleId));
     return r.count ?? 0;
@@ -113,7 +112,7 @@ export async function loadLiveCycleSettings(read: CycleSettingsReader = sessionC
     const admin = role === 'admin';
     if (!cycle) return { failed: false, loadFailed: false, today, now: at, cycle: null, applications: 0, booked: null, otherPublishedTerm: null, canEdit: admin, caps: capsFor(false, '', 0, false) };
     const [applications, otherPublishedTerm] = await Promise.all([
-      logged('applications', () => read.applications(cycle.id)),
+      logged('applications', () => read.applications(cycle.id, admin)),
       cycle.status === 'published' ? Promise.resolve(null) : logged('cycles', () => read.otherPublished(cycle.id)),
     ]);
     let booked: number | null = null;

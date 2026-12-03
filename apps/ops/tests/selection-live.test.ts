@@ -135,3 +135,50 @@ describe('capsFor', () => {
     expect(capsFor('')).toEqual({ record: false, undo: false, release: false });
   });
 });
+
+describe('the decision emails on the live page', () => {
+  // Released, p1 won; email_log: p1 confirmed, p2 claimed 2 minutes ago (still sending), p3 has no row, p4 failed (unsure,
+  // retryable), p5 got "won" logged though the awards now say not picked (kind changed), plus a row of another cycle.
+  function released() {
+    const t = tables();
+    t.cycles[0].decisions_released_at = '2026-11-25T00:00:00Z';
+    t.applications.push(
+      { id: 'p3', cycle_id: 'c1', status: 'submitted', applicant_code: 'APP-3', full_name: 'C', terpmail: 'c@x.org' },
+      { id: 'p4', cycle_id: 'c1', status: 'submitted', applicant_code: 'APP-4', full_name: 'D', terpmail: 'd@x.org' },
+      { id: 'p5', cycle_id: 'c1', status: 'submitted', applicant_code: 'APP-5', full_name: 'E', terpmail: 'e@x.org' },
+    );
+    t.scholarship_awards = [{ id: 'a1', cycle_id: 'c1', application_id: 'p1', award_name: 'Legacy', amount_cents: 250000, kind: 'main', decided_at: '2026-11-24T23:00:00Z', award_steps: [] }];
+    t.email_log = [
+      { id: 'l1', cycle_id: 'c1', kind: 'won', application_id: 'p1', resend_id: 'rs_1', sent_at: '2026-11-25T00:01:00Z' },
+      { id: 'l2', cycle_id: 'c1', kind: 'not-picked', application_id: 'p2', resend_id: null, sent_at: '2026-11-25T00:03:00Z' },
+      { id: 'l4', cycle_id: 'c1', kind: 'not-picked', application_id: 'p4', resend_id: 'unsure:2026-11-25T00:02:00Z', sent_at: '2026-11-25T00:02:00Z' },
+      { id: 'l5', cycle_id: 'c1', kind: 'won', application_id: 'p5', resend_id: 'rs_5', sent_at: '2026-11-25T00:02:00Z' },
+      { id: 'l9', cycle_id: 'c0', kind: 'not-picked', application_id: 'p3', resend_id: 'rs_9', sent_at: '2026-05-01T00:00:00Z' },
+    ];
+    return t;
+  }
+
+  it('gives an admin the real outcome from the email log, after release', async () => {
+    const v = await loadLiveSelection(reader(released()).r, 'admin', NOW);
+    expect(v.emails).toEqual({ state: 'sent', sent: 1, skipped: 0, failed: 2, failedIds: ['p3', 'p4'], unsure: 1, inProgress: 1 });
+  });
+
+  it('gives a board member no email outcome, and nobody one before release', async () => {
+    expect((await loadLiveSelection(reader(released()).r, 'board', NOW)).emails).toBeUndefined();
+    expect((await loadLiveSelection(reader(tables()).r, 'admin', NOW)).emails).toBeUndefined();
+  });
+
+  it('a failed email log read is "unchecked" (never zero) and logged with the table and code only; the page still loads', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const v = await loadLiveSelection(reader(released(), { fail: 'email_log' }).r, 'admin', NOW);
+    expect(v.loadFailed).toBe(false);
+    expect(v.emails).toEqual({ state: 'unchecked' });
+    expect(err).toHaveBeenCalledWith('[selection] read failed', { table: 'email_log', code: '42501' });
+    err.mockRestore();
+  });
+
+  it('says email is not set up when this server cannot send', async () => {
+    const v = await loadLiveSelection(reader(released()).r, 'admin', NOW, { emailOn: false });
+    expect(v.emails).toEqual({ state: 'not-configured' });
+  });
+});

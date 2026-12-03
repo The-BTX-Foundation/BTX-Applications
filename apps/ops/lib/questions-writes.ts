@@ -6,19 +6,23 @@
 //   resend;
 // - the edit guard: right before an edit is written, the question is read again as the signed-in person (browser client,
 //   RLS) and the edit is refused when its text is no longer the text the person started from, so one board member never
-//   silently overwrites another's newer edit (lib/questions-flow.ts guardEdit). A small window remains between that read
-//   and the write: the existing action takes no "expected text";
-// - a retried add first reads the group again: the existing add action makes the id on the server, so a first try that
-//   saved but lost its answer is found by its words and is never sent twice (lib/questions-flow.ts retryAdd);
-// - a drag is the same one-place moves, one after another, stopping at the first failure (the page then re-reads);
+//   silently overwrites another's newer edit (lib/questions-flow.ts guardEdit). The save then sends the words that read
+//   found as `expectedText`, and the server writes only while the row still holds them, so the window between the read
+//   and the write is closed too ("changed" comes back as a conflict, "gone" as gone; the page then reads the server);
+// - an add sends the id the page made for it (lib/tasks-ids.ts newId); a retry of a failed add sends the same id, and the
+//   server answers a duplicate id with success, so a first try that saved but lost its answer is never sent twice. A kept
+//   add from before ids were sent (no `newId`) still reads the group first (lib/questions-flow.ts retryAdd);
+// - a drag is one reorder call (the server moves the question in one database transaction; before the migration is
+//   applied the server falls back to one-place moves itself);
 // - an edit whose question already holds the person's words (a first try that saved but lost its answer) counts as saved;
 // - Undo of an add reads the question first and removes it only while it still holds the added words;
-// - the starter questions read the cycle's questions before and after, so the saved line says how many were added.
+// - the starter questions' saved line says how many the database added; when the database does not say (an older
+//   function), the count comes from reads of the cycle's questions before and after.
 //
 // Mock mode writes nothing: the board keeps the change in its own state; `?demo=failsave|conflict|timeout` make the
 // mock writer answer with that failure. The actions and the reader are passed in so tests can stand in.
 import { getBrowserClient } from '@btx/data';
-import { addStarterQuestions, moveInterviewQuestion, removeInterviewQuestion, saveInterviewQuestion } from './actions/interview-questions';
+import { addStarterQuestions, moveInterviewQuestion, removeInterviewQuestion, reorderInterviewQuestion, saveInterviewQuestion } from './actions/interview-questions';
 import { readAllPages } from './calendar-paging';
 import { ERR_SAVE, ERR_UNDO_CHANGED, guardEdit, guardUndoAdd, retryAdd, withTimeout, type NotSaved, type WriteOutcome } from './questions-flow';
 import { CLOSE_KEY, gkOf } from './questions-map';
@@ -27,18 +31,29 @@ import type { QnGroup, QnMockWrite } from './questions-view';
 /** One call's time limit. */
 export const WRITE_MS = 15_000;
 
-type Msg = { ok: boolean; message: string };
+/** An action's answer; `code` marks the server's "changed or gone" refusals. */
+type Msg = { ok: boolean; message: string; code?: string };
 
-/** The existing server actions, as the page calls them. */
+/** The server actions, as the page calls them. */
 export type QnActions = {
-  save: (cycleId: string, q: { id?: string; criterionKey: string | null; text: string }) => Promise<Msg & { id?: string }>;
+  /** Add (`newId`, no `id`) or edit (`id`, with `expectedText`: the words the guard read). */
+  save: (cycleId: string, q: { id?: string; newId?: string; criterionKey: string | null; text: string; expectedText?: string }) => Promise<Msg & { id?: string }>;
   remove: (id: string) => Promise<Msg>;
   move: (id: string, direction: 'up' | 'down') => Promise<Msg>;
-  starter: (cycleId: string) => Promise<Msg>;
+  /** Moves a question `steps` places in one call (negative = up). Absent: the one-place moves are used. */
+  reorder?: (id: string, steps: number) => Promise<Msg>;
+  /** `added`: how many the database added, when it said (a number); otherwise the writer counts from its reads. */
+  starter: (cycleId: string) => Promise<Msg & { added?: number | null }>;
 };
 
 /** The real actions. */
-export const REAL_ACTIONS: QnActions = { save: saveInterviewQuestion, remove: removeInterviewQuestion, move: moveInterviewQuestion, starter: addStarterQuestions };
+export const REAL_ACTIONS: QnActions = {
+  save: saveInterviewQuestion,
+  remove: removeInterviewQuestion,
+  move: moveInterviewQuestion,
+  reorder: reorderInterviewQuestion,
+  starter: addStarterQuestions,
+};
 
 /** A question as the guard and the retry check read it. */
 export type PeekRow = { id: string; criterionKey: string | null; text: string };
@@ -112,13 +127,16 @@ export const keyOf = (gk: string): string | null => (gk === CLOSE_KEY ? null : g
 /** Everything the page writes. */
 export type QnWriter = {
   edit: (cycleId: string, gk: string, id: string, words: string, fromText: string) => Promise<WriteOutcome>;
-  add: (cycleId: string, gk: string, words: string) => Promise<WriteOutcome>;
-  /** A retry of a failed add: reads the group first and sends only if the words are not there yet. */
+  /** `newId`: the id the page made for this add (sent as the row's id). */
+  add: (cycleId: string, gk: string, words: string, newId?: string) => Promise<WriteOutcome>;
+  /** A retry of a failed add: the same id again when the add kept one; otherwise reads the group first and sends only if
+   * the words are not there yet. */
   retryAdd: (cycleId: string, n: Extract<NotSaved, { kind: 'add' }>) => Promise<WriteOutcome | { ok: true; already: true }>;
   remove: (id: string) => Promise<WriteOutcome>;
   /** Undo of an add: removes the question only while it still holds `words`. */
   undoAdd: (id: string, words: string) => Promise<WriteOutcome>;
-  /** One-place moves, one after another; stops at the first that fails. `done` = how many went through. */
+  /** A move of `moves` one-place steps: one reorder call (all or nothing), or, without one, the steps one after another,
+   * stopping at the first that fails. `done` = how many steps went through. */
   move: (id: string, moves: ('up' | 'down')[]) => Promise<WriteOutcome & { done: number }>;
   starter: (cycleId: string) => Promise<WriteOutcome>;
 };
@@ -129,7 +147,9 @@ async function run<T extends Msg>(p: () => Promise<T>): Promise<WriteOutcome> {
     const r = await withTimeout(p(), WRITE_MS);
     if (r === 'timeout') return { ok: false, kind: 'timeout', message: '' };
     if (r.ok) return { ok: true, id: (r as { id?: string }).id };
-    if (/gone/i.test(r.message)) return { ok: false, kind: 'gone', message: r.message };
+    // The server's own "changed or gone" answers (an edit whose words someone else changed, a question removed).
+    if (r.code === 'changed') return { ok: false, kind: 'conflict', message: r.message };
+    if (r.code === 'gone' || /gone/i.test(r.message)) return { ok: false, kind: 'gone', message: r.message };
     return { ok: false, kind: 'failed', message: r.message || ERR_SAVE };
   } catch {
     return { ok: false, kind: 'failed', message: ERR_SAVE };
@@ -140,17 +160,22 @@ async function run<T extends Msg>(p: () => Promise<T>): Promise<WriteOutcome> {
 export function liveWriter(actions: QnActions = REAL_ACTIONS, peek: QnPeek = browserPeek()): QnWriter {
   return {
     async edit(cycleId, gk, id, words, fromText) {
-      const verdict = guardEdit(await peek.one(id), fromText, words);
+      const current = await peek.one(id);
+      const verdict = guardEdit(current, fromText, words);
       if (verdict === 'saved') return { ok: true };
       if (verdict === 'failed') return { ok: false, kind: 'failed', message: ERR_SAVE };
       if (verdict === 'gone') return { ok: false, kind: 'gone', message: '' };
       if (verdict === 'changed') return { ok: false, kind: 'conflict', message: '' };
-      return run(() => actions.save(cycleId, { id, criterionKey: keyOf(gk), text: words }));
+      // The words exactly as the database held them a moment ago: the server writes only while they are still there.
+      const expectedText = current !== null && current !== 'failed' ? current.text : fromText;
+      return run(() => actions.save(cycleId, { id, criterionKey: keyOf(gk), text: words, expectedText }));
     },
-    add(cycleId, gk, words) {
-      return run(() => actions.save(cycleId, { criterionKey: keyOf(gk), text: words }));
+    add(cycleId, gk, words, newId) {
+      return run(() => actions.save(cycleId, { ...(newId ? { newId } : {}), criterionKey: keyOf(gk), text: words }));
     },
     async retryAdd(cycleId, n) {
+      // The add kept its id: send it again; a first try that saved answers as success (never a twin).
+      if (n.newId) return run(() => actions.save(cycleId, { newId: n.newId, criterionKey: keyOf(n.gk), text: n.words }));
       const fresh = await peek.list(cycleId);
       const d = retryAdd(n, fresh === 'failed' ? 'failed' : peekGroups(fresh));
       if (d === 'failed') return { ok: false, kind: 'failed', message: ERR_SAVE };
@@ -171,6 +196,13 @@ export function liveWriter(actions: QnActions = REAL_ACTIONS, peek: QnPeek = bro
       return !o.ok && o.kind === 'gone' ? { ok: true } : o;
     },
     async move(id, moves) {
+      const reorder = actions.reorder;
+      if (reorder && moves.length > 0) {
+        // One call for the whole drag: the server moves it in one transaction, so it lands whole or not at all.
+        const steps = moves.reduce((n, m) => n + (m === 'up' ? -1 : 1), 0);
+        const o = await run(() => reorder(id, steps));
+        return o.ok ? { ok: true, done: moves.length } : { ...o, done: 0 };
+      }
       let done = 0;
       for (const m of moves) {
         const o = await run(() => actions.move(id, m));
@@ -181,8 +213,15 @@ export function liveWriter(actions: QnActions = REAL_ACTIONS, peek: QnPeek = bro
     },
     async starter(cycleId) {
       const before = await peek.list(cycleId);
-      const o = await run(() => actions.starter(cycleId));
+      let said: number | null = null;
+      const o = await run(async () => {
+        const r = await actions.starter(cycleId);
+        if (r.ok && typeof r.added === 'number' && Number.isInteger(r.added) && r.added >= 0) said = r.added;
+        return r;
+      });
       if (!o.ok) return o;
+      // The database's own count when it gave one.
+      if (said !== null) return { ok: true, added: said };
       const after = await peek.list(cycleId);
       // The true number added, or none when either read failed (the line then says they are on the list).
       return before === 'failed' || after === 'failed' ? { ok: true } : { ok: true, added: Math.max(0, after.length - before.length) };

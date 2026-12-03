@@ -15,6 +15,8 @@ export type AvReadOpts = { eq?: Record<string, unknown>; order?: [string, boolea
 export type AvReader = {
   rows: (table: string, select: string, o?: AvReadOpts) => Promise<Row[]>;
   all: (table: string, select: string, o: AvReadOpts) => Promise<Row[]>;
+  /** Calls a database function and returns its rows (throws `{ code }` when the database says no). Optional: without it the prefs come from the table. */
+  rpc?: (fn: string, args: Record<string, unknown>) => Promise<Row[]>;
 };
 
 /** A read that failed: which table, and the database's error code (never its message, which may hold names). */
@@ -44,6 +46,27 @@ async function tagged<T>(table: string, read: () => Promise<T>): Promise<T> {
 
 // A date column as "YYYY-MM-DD" (kept as a string, never turned into an instant).
 const dateOnly = (v: unknown): string | null => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
+
+// The function is not there yet (migration 20261203120100 not applied): PostgREST says PGRST202, Postgres 42883.
+const missingFunction = (e: unknown) => {
+  const c = codeOf(e);
+  return c === 'PGRST202' || c === '42883';
+};
+
+// The signed-in person's own limit, typed text and sent time for the cycle. The typed text may name students, so after
+// migration 20261203120100 only my_interview_prefs() (the caller's own row) returns it: signed-in users have no column
+// privilege on availability_text. Before that migration the function is missing and the table read (still allowed)
+// is used. Any other failure is a failed read.
+async function myPrefs(r: AvReader, mine: { cycle_id: unknown; user_id: string }): Promise<Row[]> {
+  if (r.rpc) {
+    try {
+      return await r.rpc('my_interview_prefs', { p_cycle_id: mine.cycle_id });
+    } catch (e) {
+      if (!missingFunction(e)) throw e;
+    }
+  }
+  return r.rows('board_interview_prefs', 'max_interviews, availability_text, availability_sent_at', { eq: mine, limit: 1 });
+}
 
 /** The signed-in person as the loader needs them (from requireStaff). */
 export type AvUser = { id: string; initials: string };
@@ -97,7 +120,7 @@ export async function loadLiveAvailability(r: AvReader, me: AvUser, now: Date = 
     const [ranges, prefs, names] = await Promise.all([
       // The primary key is (cycle, user, day, start_min), so day + start_min is unique here.
       tagged('board_free_ranges', () => r.all('board_free_ranges', 'day, start_min, end_min', { eq: mine, order: [['day', true], ['start_min', true]] })),
-      tagged('board_interview_prefs', () => r.rows('board_interview_prefs', 'max_interviews, availability_text, availability_sent_at', { eq: mine, limit: 1 })),
+      tagged('board_interview_prefs', () => myPrefs(r, mine)),
       // Row-level security returns only the caller's own names, whatever the filter says.
       tagged('board_conflicts', () => r.all('board_conflicts', 'id, name, created_at', { eq: mine, order: [['created_at', true], ['id', true]] })),
     ]);

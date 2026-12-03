@@ -17,11 +17,14 @@
 //     before the main award, stamped once, repeat answers with the same time) sets cycles.decisions_released_at (admins only, main award first, idempotent;
 //     the rule is lib/release.ts). The Selection page's "Release decisions" button calls releaseAndNotify(), which releases
 //     and then sends the "you won" / "not picked" emails.
+//   - resendDecisionEmails ("Send the K that didn't go", admins only) sends only the decision emails that did not go, for
+//     the current cycle once released (the rule is lib/release-resend.ts; "never twice" is lib/email/send.ts).
 //   - "Send the agenda" is hidden until email is set up (O8): live mode answers that it is not connected instead of
 //     guessing.
 import { hasSupabaseEnv } from '@btx/data';
-import { db, whoAmI } from '../sch-live';
+import { db, publishedCycle, whoAmI } from '../sch-live';
 import { releaseDecisionsWith, type ReleaseResult } from '../release';
+import { resendDecisionEmailsWith, type ResendAnswer } from '../release-resend';
 import { emailOutcome, type EmailOutcome } from '../release-copy';
 import { sendDecisionEmails } from '../email/send';
 import { addRefusal, checkExtraAward } from '../award-input';
@@ -164,6 +167,32 @@ export async function releaseAndNotify(cycleId: string): Promise<ReleaseAndNotif
     const sent = await sendDecisionEmails(cycleId);
     return { ok: true, releasedAt: released.releasedAt, already: released.already, emails: emailOutcome(sent) };
   } catch {
+    // The sender catches every per-student step, so a throw here comes from a read before any email: none went out.
+    console.error('[selection] decision emails failed before sending', { table: 'email_log', code: 'unknown' });
     return { ok: true, releasedAt: released.releasedAt, already: released.already, emails: { state: 'failed' } };
+  }
+}
+
+/**
+ * "Send the K that didn't go" (admins only): for the current cycle's released decisions, sends only to applicants with no
+ * confirmed email, through the same sender as the release. Refuses anyone but an admin (read on the server), any other
+ * cycle, and decisions that are not released. Mock mode has no email service.
+ */
+export async function resendDecisionEmails(cycleId: string): Promise<ResendAnswer> {
+  if (!hasSupabaseEnv()) return { ok: true, emails: { state: 'not-configured' } };
+  const client = await db();
+  try {
+    return await resendDecisionEmailsWith(
+      {
+        role: async () => (await whoAmI(client))?.role ?? null,
+        currentCycle: async () => publishedCycle(client),
+        send: (id) => sendDecisionEmails(id, {}, { retryStale: true }),
+      },
+      cycleId,
+    );
+  } catch {
+    // A read failed before any email was sent (the sender never throws once sending starts).
+    console.error('[selection] resend failed before sending', { table: 'cycles', code: 'unknown' });
+    return { ok: false, message: "No emails went out. Try again." };
   }
 }

@@ -1,10 +1,12 @@
-// The Interview questions page's writer (lib/questions-writes.ts) with stand-in actions and reads: the existing actions are
-// called as the old page called them; the edit guard refuses another person's newer words; a retried add never sends a
-// twin; a timeout is never a resend; a drag stops at the first failed move; removing a question already gone is done.
+// The Interview questions page's writer (lib/questions-writes.ts) with stand-in actions and reads: the edit guard refuses
+// another person's newer words and the save carries the words it read (the server's "changed" and "gone" come back as
+// their own results); an add sends the page's id and its retry the same id; a timeout is never a resend; a drag is one
+// reorder call (or, without one, one-place moves that stop at the first failure); removing a question already gone is
+// done; the starter count is the database's own when it gives one.
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@btx/data', () => ({ getBrowserClient: () => ({}), hasSupabaseEnv: () => true }));
-vi.mock('@/lib/actions/interview-questions', () => ({ saveInterviewQuestion: vi.fn(), removeInterviewQuestion: vi.fn(), moveInterviewQuestion: vi.fn(), addStarterQuestions: vi.fn() }));
+vi.mock('@/lib/actions/interview-questions', () => ({ saveInterviewQuestion: vi.fn(), removeInterviewQuestion: vi.fn(), moveInterviewQuestion: vi.fn(), reorderInterviewQuestion: vi.fn(), addStarterQuestions: vi.fn() }));
 
 import { ERR_SAVE, ERR_UNDO_CHANGED } from '@/lib/questions-flow';
 import { CLOSE_KEY } from '@/lib/questions-map';
@@ -21,10 +23,16 @@ const actions = (o: Partial<QnActions> = {}): QnActions => ({
 const peek = (o: Partial<QnPeek> = {}): QnPeek => ({ one: vi.fn(async () => ({ text: 'Two' })), list: vi.fn(async () => []), ...o });
 
 describe('liveWriter', () => {
-  it('edits through saveInterviewQuestion with the id and the database key', async () => {
+  it('edits through saveInterviewQuestion with the id, the database key and the words the guard read', async () => {
     const a = actions();
-    expect(await liveWriter(a, peek()).edit('cyc', CLOSE_KEY, 'q2', 'Deux', 'Two')).toEqual({ ok: true, id: 'new-id' });
-    expect(a.save).toHaveBeenCalledWith('cyc', { id: 'q2', criterionKey: null, text: 'Deux' });
+    expect(await liveWriter(a, peek({ one: async () => ({ text: 'Two ' }) })).edit('cyc', CLOSE_KEY, 'q2', 'Deux', 'Two')).toEqual({ ok: true, id: 'new-id' });
+    expect(a.save).toHaveBeenCalledWith('cyc', { id: 'q2', criterionKey: null, text: 'Deux', expectedText: 'Two ' });
+  });
+  it('the server’s "changed" is a conflict and its "gone" is gone', async () => {
+    const changed = actions({ save: vi.fn(async () => ({ ok: false, message: 'Someone else changed this question.', code: 'changed' })) });
+    expect(await liveWriter(changed, peek()).edit('cyc', 'a', 'q2', 'Deux', 'Two')).toMatchObject({ ok: false, kind: 'conflict' });
+    const gone = actions({ save: vi.fn(async () => ({ ok: false, message: 'Not there.', code: 'gone' })) });
+    expect(await liveWriter(gone, peek()).edit('cyc', 'a', 'q2', 'Deux', 'Two')).toMatchObject({ ok: false, kind: 'gone' });
   });
   it('refuses an edit when someone changed the question since, and writes nothing', async () => {
     const a = actions();
@@ -33,10 +41,18 @@ describe('liveWriter', () => {
     expect(await liveWriter(a, peek({ one: async () => 'failed' })).edit('cyc', 'a', 'q2', 'Deux', 'Two')).toMatchObject({ ok: false, kind: 'failed', message: ERR_SAVE });
     expect(a.save).not.toHaveBeenCalled();
   });
-  it('adds without an id and passes on the action plain message when it says no', async () => {
+  it('adds with the page’s id and passes on the action plain message when it says no', async () => {
     const a = actions({ save: vi.fn(async () => ({ ok: false, message: 'Keep the question under 500 characters.' })) });
-    expect(await liveWriter(a, peek()).add('cyc', 'community', 'x')).toEqual({ ok: false, kind: 'failed', message: 'Keep the question under 500 characters.' });
-    expect(a.save).toHaveBeenCalledWith('cyc', { criterionKey: 'community', text: 'x' });
+    expect(await liveWriter(a, peek()).add('cyc', 'community', 'x', 'u-1')).toEqual({ ok: false, kind: 'failed', message: 'Keep the question under 500 characters.' });
+    expect(a.save).toHaveBeenCalledWith('cyc', { newId: 'u-1', criterionKey: 'community', text: 'x' });
+  });
+  it('a retried add that kept its id sends the same id again, without a read', async () => {
+    const a = actions({ save: vi.fn(async () => ({ ...ok, id: 'u-1' })) });
+    const list = vi.fn(async () => []);
+    const n = { key: 'a:1', kind: 'add' as const, cycleId: 'cyc', gk: 'community', words: 'New one', knownIds: ['q1'], newId: 'u-1', message: ERR_SAVE };
+    expect(await liveWriter(a, peek({ list })).retryAdd('cyc', n)).toEqual({ ok: true, id: 'u-1' });
+    expect(a.save).toHaveBeenCalledWith('cyc', { newId: 'u-1', criterionKey: 'community', text: 'New one' });
+    expect(list).not.toHaveBeenCalled();
   });
   it('a retried add that the server already lists sends nothing', async () => {
     const a = actions();
@@ -66,7 +82,20 @@ describe('liveWriter', () => {
     const a = actions({ remove: vi.fn(async () => ({ ok: false, message: 'That question is already gone.' })) });
     expect(await liveWriter(a, peek()).remove('q1')).toEqual({ ok: true });
   });
-  it('a drag runs its one-place moves in order and stops at the first failure', async () => {
+  it('a drag is one reorder call with the net steps, all or nothing', async () => {
+    const reorder = vi.fn(async () => ok);
+    const a = actions({ reorder });
+    expect(await liveWriter(a, peek()).move('q1', ['down', 'down', 'down'])).toEqual({ ok: true, done: 3 });
+    expect(await liveWriter(a, peek()).move('q1', ['up', 'up'])).toEqual({ ok: true, done: 2 });
+    expect(reorder.mock.calls).toEqual([
+      ['q1', 3],
+      ['q1', -2],
+    ]);
+    expect(a.move).not.toHaveBeenCalled();
+    const refused = actions({ reorder: vi.fn(async () => ({ ok: false, message: 'The questions changed. Try again.' })) });
+    expect(await liveWriter(refused, peek()).move('q1', ['down'])).toEqual({ ok: false, kind: 'failed', message: 'The questions changed. Try again.', done: 0 });
+  });
+  it('without a reorder action, a drag runs its one-place moves in order and stops at the first failure', async () => {
     let n = 0;
     const a = actions({ move: vi.fn(async () => (++n === 2 ? { ok: false, message: "Couldn't save." } : ok)) });
     expect(await liveWriter(a, peek()).move('q1', ['down', 'down', 'down'])).toMatchObject({ ok: false, done: 1 });
@@ -115,7 +144,12 @@ describe('liveWriter: review fixes', () => {
     expect(await liveWriter(c, peek({ one: async () => 'failed' })).undoAdd('q9', 'New one')).toMatchObject({ ok: false, kind: 'failed', message: ERR_SAVE });
     expect(c.remove).not.toHaveBeenCalled();
   });
-  it('the starter questions report the true number added, counted from reads before and after', async () => {
+  it('the starter questions report the number the database said it added', async () => {
+    const list = vi.fn(async () => []);
+    expect(await liveWriter(actions({ starter: vi.fn(async () => ({ ...ok, added: 10 })) }), peek({ list })).starter('cyc')).toEqual({ ok: true, added: 10 });
+    expect(await liveWriter(actions({ starter: vi.fn(async () => ({ ...ok, added: 0 })) }), peek({ list })).starter('cyc')).toEqual({ ok: true, added: 0 });
+  });
+  it('without the database’s number, the starter questions count from reads before and after', async () => {
     const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `q${i}`, criterionKey: null, text: `Q${i}` }));
     const list = vi.fn().mockResolvedValueOnce(rows(2)).mockResolvedValueOnce(rows(12));
     expect(await liveWriter(actions(), peek({ list })).starter('cyc')).toEqual({ ok: true, added: 10 });

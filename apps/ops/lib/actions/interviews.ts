@@ -7,8 +7,10 @@
 // In mock mode (no Supabase env) the actions succeed and change nothing, like the Figma preview.
 import { hasSupabaseEnv } from '@btx/data';
 import { sessionClient } from '../supabase-server';
-import { planPairing, runPairing, setVideoLinks, swapInterviewer, type Db } from '../pairing-db';
+import { currentCycle, planPairing, runPairing, setVideoLinks, swapInterviewer, type Db } from '../pairing-db';
 import { addTime, openProposedTimes, rebalanceInterviews, rebuildProposedTimes, removeTime } from '../interview-flow-db';
+import { rebalanceFingerprint, teamsFingerprint } from '../plan-fingerprint';
+import { CHANGED } from '../interviews-map';
 import { sendBookingInvites } from '../email/send';
 import { remindLine, remindUnbooked } from '../email/remind-students';
 import { sendAvailabilityReminders, sendRebalanceEmails, sendVideoLinkEmails, type InterviewMailResult } from '../email/interviews';
@@ -21,6 +23,16 @@ import { serverAccessToken } from '../teams/token';
 type Msg = { ok: boolean; message: string };
 
 const db = async () => (await sessionClient()) as unknown as Db;
+
+/** The words when a cycle id from the browser is not the cycle the Interviews page is on now. */
+const NOT_CURRENT = 'This is not the current cycle. Reload the page.';
+
+// True when `cycleId` is the cycle the Interviews page is on now: the same picker as its loader (lib/interviews.ts
+// loadInterviews: pairing-db currentCycle, the newest published cycle). Throws when the read fails.
+async function isCurrentCycle(client: Db, cycleId: string): Promise<boolean> {
+  const c = await currentCycle(client);
+  return !!c && c.id === cycleId;
+}
 
 export type PairingPreview = { ok: boolean; message: string; unpaired: number; wouldPair: number; uncovered: number };
 
@@ -91,19 +103,21 @@ export async function saveVideoLinks(links: { slotId: string; url: string }[]): 
   }
 }
 
-export type TeamsLinksMsg = Msg & { links: { slotId: string; url: string }[] };
-export type TeamsPreview = Msg & { toMake: number; replacing: number; handCheck: number; toEmail: number; confirm: string };
+/** `changed`: the plan was no longer the one the confirm showed, so nothing was made or sent. */
+export type TeamsLinksMsg = Msg & { links: { slotId: string; url: string }[]; changed?: boolean };
+/** `fingerprint`: the plan's fingerprint (lib/plan-fingerprint.ts); the confirm sends it back to makeTeamsLinksAction. */
+export type TeamsPreview = Msg & { toMake: number; replacing: number; handCheck: number; toEmail: number; confirm: string; fingerprint: string };
 
 // The confirm step before "Make Teams links": how many links it makes, how many it replaces, and how many interviews
 // within 24 hours it leaves for a hand check. Changes nothing.
 export async function previewTeamsLinksAction(): Promise<TeamsPreview> {
-  const none = { toMake: 0, replacing: 0, handCheck: 0, toEmail: 0 };
+  const none = { toMake: 0, replacing: 0, handCheck: 0, toEmail: 0, fingerprint: '' };
   if (!hasSupabaseEnv()) return { ok: true, message: '', ...none, confirm: 'Teams links are made only in the live Ops Hub.' };
   try {
     const p = await planTeamsLinks(await db());
     if (!p.ok) return { ok: false, message: p.message, ...none, confirm: '' };
     const n = { toMake: p.toMake.length, replacing: p.replacing, handCheck: p.handCheck, toEmail: p.toEmail };
-    return { ok: true, message: '', ...n, confirm: teamsConfirmLine(n) };
+    return { ok: true, message: '', ...n, confirm: teamsConfirmLine(n), fingerprint: teamsFingerprint(p.toMake.map((t) => t.slotId)) };
   } catch {
     return { ok: false, message: "Couldn't check the Teams links. Try again.", ...none, confirm: '' };
   }
@@ -124,10 +138,17 @@ function teamsMailLine(m: InterviewMailResult): string {
 // paired interview ahead with a Teams link is emailed to the student and both interviewers; the email log keeps each
 // address-and-link pair to one email, so people who already have theirs get nothing new. When Teams is not connected
 // the message says so and nothing changes. Mock mode makes nothing.
-export async function makeTeamsLinksAction(): Promise<TeamsLinksMsg> {
+// `expectedFingerprint` is the fingerprint the confirm's preview showed: the plan is worked out again first and, when its
+// fingerprint differs, nothing is made or sent and the answer is `changed`. (makeTeamsLinks plans once more inside, in
+// lib/teams/links.ts, which this does not change: only the moments between this check and that plan remain open.)
+export async function makeTeamsLinksAction(expectedFingerprint: string): Promise<TeamsLinksMsg> {
   if (!hasSupabaseEnv()) return { ok: true, message: 'Teams links are made only in the live Ops Hub.', links: [] };
   try {
-    const r = await makeTeamsLinks(await db(), { token: () => serverAccessToken() });
+    const client = await db();
+    const plan = await planTeamsLinks(client);
+    if (!plan.ok) return { ok: false, message: plan.message, links: [] };
+    if (teamsFingerprint(plan.toMake.map((t) => t.slotId)) !== expectedFingerprint) return { ok: false, message: CHANGED, links: [], changed: true };
+    const r = await makeTeamsLinks(client, { token: () => serverAccessToken() });
     if (!r.ok) return { ok: false, message: r.message, links: [] };
     const line = teamsLinksLine(r);
     if (r.emailSlotIds.length === 0) return { ok: true, message: line, links: r.links };
@@ -153,17 +174,16 @@ export async function rebuildTimes(cycleId: string): Promise<Msg> {
   }
 }
 
-// Adds one 30-minute time ("2026-11-10", "18:30" Eastern). After the times were sent, a new one opens to students at once.
+// Adds one 30-minute time ("2026-11-10", "18:30" Eastern). `openNow` (the page sends it once the times were sent) opens
+// this one time to students at once, and no other time. The server also opens it when the cycle already has an opened
+// time, so a time added after "Send times" never stays hidden because the page was loaded before the send
+// (lib/interview-flow-db.ts addTime). Otherwise it stays proposed until "Send times".
 export async function addProposedTime(cycleId: string, date: string, time: string, openNow: boolean): Promise<Msg & { slotId?: string }> {
   if (!hasSupabaseEnv()) return { ok: true, message: 'Added.' };
   try {
     const client = await db();
-    const r = await addTime(client, cycleId, date, time);
+    const r = await addTime(client, cycleId, date, time, new Date(), { openNow: openNow === true });
     if (!r.ok) return r;
-    if (openNow) {
-      const o = await openProposedTimes(client, cycleId);
-      if (!o.ok) return o;
-    }
     return { ok: true, message: 'Added.', slotId: r.slotId };
   } catch {
     return { ok: false, message: "That didn't save. Try again." };
@@ -190,7 +210,10 @@ export async function sendTimes(cycleId: string): Promise<SendTimesResult> {
   const fail = (message: string): SendTimesResult => ({ ok: false, message, emailed: 0, notConfigured: false });
   if (!hasSupabaseEnv()) return { ok: true, message: 'The times are open in the Portal.', emailed: 0, notConfigured: false };
   try {
-    const opened = await openProposedTimes(await db(), cycleId);
+    const client = await db();
+    // Only the cycle the page is on: any other id from the browser is refused before anything opens or sends.
+    if (!(await isCurrentCycle(client, cycleId))) return fail(NOT_CURRENT);
+    const opened = await openProposedTimes(client, cycleId);
     if (!opened.ok) return fail(opened.message);
     const r = await sendBookingInvites(cycleId);
     const open = 'The times are open in the Portal.';
@@ -214,6 +237,8 @@ export async function sendTimes(cycleId: string): Promise<SendTimesResult> {
 export async function remindBoard(cycleId: string): Promise<Msg> {
   if (!hasSupabaseEnv()) return { ok: true, message: `Emailed ${namesLine(FLOW_PEOPLE.filter((p) => FLOW_WAITING_IDS.includes(p.userId)).map((p) => p.name))}.` };
   try {
+    // Only the cycle the page is on: any other id from the browser is refused before any email goes.
+    if (!(await isCurrentCycle(await db(), cycleId))) return { ok: false, message: NOT_CURRENT };
     return remindMessage(await sendAvailabilityReminders(cycleId));
   } catch {
     return { ok: false, message: "That didn't send. Try again." };
@@ -235,29 +260,33 @@ export async function remindStudentsAction(cycleId: string, ids: string[] | null
 
 // ---- fairness (admin) --------------------------------------------------------------------------------------------
 
-export type RebalancePreview = { ok: boolean; message: string; moves: MoveView[] };
+/** `fingerprint`: the plan's fingerprint (lib/plan-fingerprint.ts); the confirm sends it back to rebalanceAction. */
+export type RebalancePreview = { ok: boolean; message: string; moves: MoveView[]; fingerprint: string };
 
-// What "Rebalance future interviews" would move, for the confirm step. Moves nothing.
+// What "Rebalance future interviews" would move, for the confirm step, with the plan's fingerprint. Moves nothing.
 export async function previewRebalanceAction(cycleId: string): Promise<RebalancePreview> {
   // Mock mode: the page builds the preview from its own sample data.
-  if (!hasSupabaseEnv()) return { ok: true, message: '', moves: [] };
+  if (!hasSupabaseEnv()) return { ok: true, message: '', moves: [], fingerprint: '' };
   try {
     const r = await previewRebalance(await db(), cycleId);
-    return r.ok ? { ok: true, message: '', moves: r.moves } : { ok: false, message: r.message, moves: [] };
+    return r.ok ? { ok: true, message: '', moves: r.moves, fingerprint: rebalanceFingerprint(r.moves) } : { ok: false, message: r.message, moves: [], fingerprint: '' };
   } catch {
-    return { ok: false, message: "Couldn't check the rebalance. Try again.", moves: [] };
+    return { ok: false, message: "Couldn't check the rebalance. Try again.", moves: [], fingerprint: '' };
   }
 }
 
-export type RebalanceResult = Msg & { moves: MoveView[]; at: string };
+/** `changed`: the plan was no longer the one the confirm showed, so nothing moved and no email went. */
+export type RebalanceResult = Msg & { moves: MoveView[]; at: string; changed?: boolean };
 
 // Moves future interviews (never within 48 hours; every interview keeps two people), then emails the people affected.
-export async function rebalanceAction(cycleId: string): Promise<RebalanceResult> {
+// `expectedFingerprint` is the fingerprint the confirm's preview showed: rebalanceInterviews compares its fresh plan with
+// it before writing anything, and a different plan answers `changed` with nothing moved.
+export async function rebalanceAction(cycleId: string, expectedFingerprint: string): Promise<RebalanceResult> {
   const at = new Date().toISOString();
   if (!hasSupabaseEnv()) return { ok: true, message: '', moves: [], at };
   try {
-    const r = await rebalanceInterviews(await db(), cycleId);
-    if (!r.ok) return { ok: false, message: r.message, moves: [], at };
+    const r = await rebalanceInterviews(await db(), cycleId, new Date(), String(expectedFingerprint ?? ''));
+    if (!r.ok) return 'changed' in r ? { ok: false, message: r.message, moves: [], at, changed: true } : { ok: false, message: r.message, moves: [], at };
     const moves: MoveView[] = r.moves.map((m) => ({ slotId: m.slotId, startsAt: m.startsAt, applicant: m.applicant, from: m.from, to: m.to, fromName: m.fromName, toName: m.toName }));
     const n = moves.length;
     if (n === 0) return { ok: true, message: 'Nothing needed to move.', moves, at };

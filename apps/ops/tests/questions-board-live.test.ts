@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: vi.fn(), replace: vi.fn() }), usePathname: () => '/scholarships/interviews/questions' }));
 vi.mock('next/link', () => ({ default: ({ href, children, ...p }: { href: string; children: unknown }) => createElement('a', { href, ...p }, children as never) }));
 vi.mock('@btx/data', () => ({ getBrowserClient: () => ({}), hasSupabaseEnv: () => true }));
-vi.mock('@/lib/actions/interview-questions', () => ({ saveInterviewQuestion: vi.fn(), removeInterviewQuestion: vi.fn(), moveInterviewQuestion: vi.fn(), addStarterQuestions: vi.fn() }));
+vi.mock('@/lib/actions/interview-questions', () => ({ saveInterviewQuestion: vi.fn(), removeInterviewQuestion: vi.fn(), moveInterviewQuestion: vi.fn(), reorderInterviewQuestion: vi.fn(), addStarterQuestions: vi.fn() }));
 
 import { QuestionsBoard } from '@/components/questions/questions-board';
 import { liveCaps, mockCaps } from '@/lib/questions-map';

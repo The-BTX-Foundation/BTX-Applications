@@ -10,8 +10,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { signOut } from '@btx/data';
-import { GROUPS, PEOPLE, TOP, type NavGroup } from '@/lib/nav';
-import { NAV_COUNTS, NAV_COUNTS_STRESS_MENU, NAV_COUNTS_STRESS_SIDE, NAV_COUNTS_STRESS_TABS, type Counts } from '@/mock/nav';
+import { groupsWithCycle, PEOPLE, TOP, type NavGroup } from '@/lib/nav';
+import { NAV_COUNTS, NAV_COUNTS_STRESS_MENU, NAV_COUNTS_STRESS_SIDE, NAV_COUNTS_STRESS_TABS, NAV_CYCLE_TERM, type Counts } from '@/mock/nav';
 import { accountFromRoleText, setReviewAccount } from '@/lib/review-account';
 import { reviewScreen } from '@/lib/review-screens';
 import { NotificationsRow } from './notifications-row';
@@ -143,7 +143,9 @@ function useOpenGroups(pathname: string, initial: Record<string, boolean> = {}) 
 
 // The whole shell around a page.
 // `counts` are the real gold counts (live mode); without them the sample counts in mock/nav.ts are drawn.
-export function Shell({ user, counts, children }: { user: ShellUser; counts?: Counts; children: React.ReactNode }) {
+// `cycleTerm` names the sidebar's Cycle entry ("Spring 2027 cycle") in live mode; null or missing = plain "Cycle".
+// Mock mode (no counts) shows the sample cycle's name.
+export function Shell({ user, counts, cycleTerm, children }: { user: ShellUser; counts?: Counts; cycleTerm?: string | null; children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   // The phone menu is open for one page: it remembers the path it was opened on, so going to another page closes it.
@@ -155,6 +157,7 @@ export function Shell({ user, counts, children }: { user: ShellUser; counts?: Co
   const sideCounts: Counts = counts ?? (stress ? NAV_COUNTS_STRESS_SIDE : NAV_COUNTS);
   const tabCounts: Counts = counts ?? (stress ? NAV_COUNTS_STRESS_TABS : NAV_COUNTS);
   const menuCounts: Counts = counts ?? (stress ? NAV_COUNTS_STRESS_MENU : NAV_COUNTS);
+  const groups = groupsWithCycle(counts ? cycleTerm : NAV_CYCLE_TERM);
   // Rayken Review (Preview only): tell the feedback widget whether this is an admin or a board member. Never the name.
   const roleText = user.roleText;
   useEffect(() => {
@@ -195,7 +198,7 @@ export function Shell({ user, counts, children }: { user: ShellUser; counts?: Co
             );
           })}
           <div className="o-sep" />
-          {GROUPS.map((g) => (
+          {groups.map((g) => (
             <Group key={g.id} group={g} pathname={pathname} open={side.isOpen(g)} onToggle={() => side.toggle(g)} counts={sideCounts} />
           ))}
           <div className="o-sep b" />
@@ -257,7 +260,7 @@ export function Shell({ user, counts, children }: { user: ShellUser; counts?: Co
                 </Link>
               );
             })}
-            {GROUPS.map((g) => (
+            {groups.map((g) => (
               <Group key={g.id} group={g} pathname={pathname} open={sheet.isOpen(g)} onToggle={() => sheet.toggle(g)} phone counts={menuCounts} />
             ))}
             <div className="o-m-sep" />

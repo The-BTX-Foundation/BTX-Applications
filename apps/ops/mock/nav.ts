@@ -17,3 +17,6 @@ export const NAV_COUNTS_STRESS_SIDE: Counts = { today: 6, chat: '99+', scholarsh
 export const NAV_COUNTS_STRESS_TABS: Counts = { today: '99+', chat: '99+' };
 // Phone menu sheet (Figma "Phone: menu open, stress"): this frame draws Board chat and Scoring as 0.
 export const NAV_COUNTS_STRESS_MENU: Counts = { today: 6, chat: 0, scoring: 0 };
+
+// The sample cycle's name for the sidebar's Cycle entry in mock mode ("Fall 2026 cycle").
+export const NAV_CYCLE_TERM = 'Fall 2026';

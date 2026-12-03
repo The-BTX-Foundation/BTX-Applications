@@ -19,10 +19,10 @@ import { useRouter } from 'next/navigation';
 import { Fold } from '@/components/refresh/fold';
 import { Icon } from '@/components/refresh/icons';
 import { NewsCard } from '@/components/refresh/news-card';
-import { recordAward, releaseAndNotify, undoAward } from '@/lib/actions/selection';
+import { recordAward, releaseAndNotify, resendDecisionEmails, undoAward } from '@/lib/actions/selection';
 import { clock, easternDay, shortDate } from '@/lib/refresh-time';
 import { canShowRelease } from '@/lib/release';
-import { emailLine, releaseTitle, type EmailOutcome } from '@/lib/release-copy';
+import { emailLine, releaseTitle, resendLabel, resendTitle, unsentCount, type EmailOutcome } from '@/lib/release-copy';
 import {
   BAR_MAX,
   CALL_NOTE,
@@ -69,7 +69,7 @@ import {
   type RelState,
 } from '@/lib/selection-state';
 import { SlBodySkel, SlHead } from './selection-skeleton';
-import { guarded, newGuard, runRelease, writeRecord, writeUndo, type SlActions, type WriteResult } from './selection-writes';
+import { guarded, newGuard, runRelease, runResend, writeRecord, writeUndo, type SlActions, type WriteResult } from './selection-writes';
 
 type Props = { view: SelectionView; live: boolean };
 
@@ -94,7 +94,14 @@ export function SelectionBoard({ view, live }: Props) {
   // Local changes over the server's awards (mock: the whole truth; live: what an answered write did, until the re-read).
   const [over, setOver] = useState<AwardOver>(NO_OVER);
   const [releasedLocal, setReleasedLocal] = useState<string | null>(null);
-  const [emails, setEmails] = useState<EmailOutcome | null>(null);
+  // The decision emails: the server's (view.emails: admins after release, read from the email log; mock ?demo=partial),
+  // overridden by what a release or resend answered on this page until the next server data is taken in. `null` here
+  // means "unknown now" (a send that never answered).
+  const [emailsLocal, setEmails] = useState<EmailOutcome | null | undefined>(undefined);
+  const emails: EmailOutcome | null = emailsLocal !== undefined ? emailsLocal : (view.emails ?? null);
+  // "Send the K that didn't go": its confirm, the send, and what a failed or unanswered send said.
+  const [resend, setResend] = useState<'idle' | 'confirm' | 'running'>('idle');
+  const [resendErr, setResendErr] = useState('');
   const [rel, setRel] = useState<RelState>('idle');
   const [relMsg, setRelMsg] = useState('');
   // The server's clock on the data shown when a release attempt failed (the answer is trusted only from newer data), and
@@ -135,6 +142,8 @@ export function SelectionBoard({ view, live }: Props) {
     setSeen(sig);
     setRefreshed(false);
     setOver(NO_OVER);
+    // Live: the server's own email counts replace what this page last heard (mock keeps its local answers).
+    if (live) setEmails(undefined);
   }
   // A release that failed or never answered: once data read after the attempt lands, it says what already happened.
   if (canSettleCheck({ rel, idle, from: relFrom, now: view.now })) {
@@ -153,6 +162,7 @@ export function SelectionBoard({ view, live }: Props) {
   // One record or undo at a time; the release at most once per page visit (it emails every applicant).
   const writeGuard = useRef(newGuard());
   const releaseGuard = useRef(newGuard());
+  const resendGuard = useRef(newGuard());
 
   const releasedAt = releasedLocal ?? cycle?.releasedAt ?? null;
   const awards = withOver(view.awards, over);
@@ -458,7 +468,7 @@ export function SelectionBoard({ view, live }: Props) {
           return;
         }
         const at = stamp();
-        const out: EmailOutcome = { state: 'sent', sent: cycle.total, skipped: 0, failed: 0 };
+        const out: EmailOutcome = { state: 'sent', sent: cycle.total, skipped: 0, failed: 0, failedIds: [], unsure: 0, inProgress: 0 };
         setReleasedLocal(at);
         setEmails(out);
         setRel('idle');
@@ -487,6 +497,59 @@ export function SelectionBoard({ view, live }: Props) {
       setRel('checking');
       focusK.current = 'release-note';
       say('Checking what happened. Decisions may already be released and emails may have been sent.');
+    }
+    reread();
+  };
+
+  // ---------- Send the ones that didn't go ----------
+
+  // Opens the resend confirm (admins only, once decisions are out and some emails didn't go).
+  const askResend = () => {
+    if (!caps.release || !releasedAt || unsentCount(emails) === 0 || resend !== 'idle') return;
+    setResendErr('');
+    setResend('confirm');
+    focusK.current = 'cfResendText';
+  };
+
+  // Closes the resend confirm (Back or Escape) and returns focus to its button.
+  const closeResend = () => {
+    if (resend !== 'confirm') return;
+    setResend('idle');
+    focusK.current = 'resend';
+  };
+
+  // Sends only the decision emails that didn't go (the server skips everyone already emailed). One at a time; a failed or
+  // unanswered send drops the old count (it may be out of date) and re-reads the page.
+  const resendNow = async () => {
+    if (resend !== 'confirm' || !cycle || resendGuard.current.inFlight) return;
+    const k = unsentCount(emails);
+    setResend('running');
+    if (!live) {
+      // Mock: the demo's 600 ms, then every email has gone out.
+      later(() => {
+        const out: EmailOutcome = emails?.state === 'sent' ? { ...emails, sent: k, skipped: emails.sent + emails.skipped, failed: 0, failedIds: [] } : { state: 'sent', sent: k, skipped: 0, failed: 0, failedIds: [], unsure: 0, inProgress: 0 };
+        setEmails(out);
+        setResend('idle');
+        focusK.current = 'go-awardees';
+        say(emailLine(out));
+      }, 600);
+      return;
+    }
+    setBusy((b) => b + 1);
+    const r = await runResend(resendDecisionEmails, cycle.id ?? '', resendGuard.current);
+    setBusy((b) => b - 1);
+    if (r.kind === 'busy') return;
+    setResend('idle');
+    if (r.kind === 'sent') {
+      setEmails(r.emails);
+      focusK.current = unsentCount(r.emails) > 0 ? 'resend' : 'go-awardees';
+      say(emailLine(r.emails));
+    } else {
+      const text = r.kind === 'refused' ? r.message : 'No answer in time. Reload to check. Some emails may already have gone out.';
+      if (r.kind === 'unknown') setEmails(null);
+      setResendErr(text);
+      focusK.current = 'resendErr';
+      say(text);
     }
     reread();
   };
@@ -1236,6 +1299,53 @@ export function SelectionBoard({ view, live }: Props) {
     </div>
   );
 
+  // After the release: "Send the K that didn't go" (admins only, when the emails' real counts say K didn't), its confirm,
+  // and the line a failed or unanswered send leaves.
+  const resendBlock = (): ReactNode => {
+    const k = unsentCount(emails);
+    const err = errLine(resendErr, 'resendErr');
+    if (!caps.release || k === 0) return err ? <div className="sl-dsb">{err}</div> : null;
+    const running = resend === 'running';
+    return (
+      <div className="sl-dsb">
+        {resend === 'idle' ? (
+          <button type="button" className="rf-btn" data-k="resend" onClick={askResend}>
+            <Icon name="send" />
+            {resendLabel(k)}
+          </button>
+        ) : (
+          <div
+            className="sl-confirm"
+            role="group"
+            aria-labelledby="sl-cfs"
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape') return;
+              e.preventDefault();
+              closeResend();
+            }}
+          >
+            <h3 id="sl-cfs">{resendTitle(k)}</h3>
+            <div id="sl-cfs-t" tabIndex={-1} data-k="cfResendText">
+              <p>Students who already have their email don&apos;t get it again.</p>
+            </div>
+            <div className="sl-cact">
+              <SlGo k="confirmResend" className="rf-btn rf-btn-gold" describedBy="sl-cfs-t" busy={running} onGo={() => void resendNow()}>
+                <Icon name="send" />
+                <span>{running ? 'Sending' : `Send ${k}`}</span>
+              </SlGo>
+              {running ? null : (
+                <button type="button" className="rf-lnk" data-k="cancelResend" onClick={closeResend}>
+                  Back
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {err}
+      </div>
+    );
+  };
+
   const step3 = (): ReactNode => {
     if (releasedAt) {
       const [sub, ...warn] = releasedLines({ emailLine: emails ? emailLine(emails) : null, emails, rel });
@@ -1253,6 +1363,7 @@ export function SelectionBoard({ view, live }: Props) {
             </span>
           </div>
           {warn.length ? <div className="sl-dsb">{warn.map((w) => errLine(w))}</div> : null}
+          {resendBlock()}
           <div className="sl-dsb">
             <Link className="rf-lnk" href="/scholarships/awardees" data-k="go-awardees">
               Follow up on Awardees

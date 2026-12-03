@@ -131,7 +131,17 @@ export function guardUndoAdd(current: { text: string } | null | 'failed', words:
 
 /** A save that did not go through, kept with the person's words (lib/questions-store.ts). */
 export type NotSaved =
-  | { key: string; kind: 'add'; /** The cycle it was for. */ cycleId: string; gk: string; words: string; /** Ids the group held before the add (a new id with these words = it saved). */ knownIds: string[]; message: string; busy?: boolean }
+  | {
+      key: string;
+      kind: 'add';
+      /** The cycle it was for. */ cycleId: string;
+      gk: string;
+      words: string;
+      /** Ids the group held before the add (a new id with these words = it saved). */ knownIds: string[];
+      /** The id the page made for this add: a retry sends it again, so the server never makes a twin. */ newId?: string;
+      message: string;
+      busy?: boolean;
+    }
   | { key: string; kind: 'edit'; /** The cycle it was for. */ cycleId: string; gk: string; qid: string; words: string; /** The text the edit started from (the guard compares it). */ fromText: string; message: string; conflict: boolean; busy?: boolean };
 
 /** A failed save kept from another cycle: it keeps its words (Copy, Remove) but is never retried against this cycle. */
@@ -153,9 +163,9 @@ export function isListed(n: NotSaved, groups: QnGroup[]): boolean {
 export const isOrphan = (n: NotSaved, groups: QnGroup[]): boolean => n.kind === 'edit' && !findQ(groups, n.qid);
 
 /**
- * What a retry of a failed add does, from a fresh read of the group: the words are already there (the first try saved,
- * only its answer was lost) = 'already', so nothing is sent twice; otherwise 'send'. The existing add action makes the id
- * on the server, so this read is what stops a twin.
+ * What a retry of a failed add that kept no id does, from a fresh read of the group: the words are already there (the
+ * first try saved, only its answer was lost) = 'already', so nothing is sent twice; otherwise 'send'. (An add that kept
+ * its id is sent again with that id instead: the server answers a duplicate id with success.)
  */
 export function retryAdd(n: Extract<NotSaved, { kind: 'add' }>, fresh: QnGroup[] | 'failed'): 'already' | 'send' | 'failed' {
   if (fresh === 'failed') return 'failed';

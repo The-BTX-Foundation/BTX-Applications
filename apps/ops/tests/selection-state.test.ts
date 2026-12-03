@@ -1,10 +1,9 @@
 // The Selection board's state rules (lib/selection-state.ts): the failure-then-re-read path, freshness, focus targets,
-// failure wording, the released lines (including the partial-send warning) and the two-main-awards guard.
+// failure wording, the released lines (built from the sender's real counts) and the two-main-awards guard.
 import { describe, expect, it } from 'vitest';
 import { emailLine, type EmailOutcome } from '@/lib/release-copy';
 import { NO_ANSWER, SAVE_ERR } from '@/lib/selection-map';
 import {
-  PARTIAL_EMAILS,
   UNCONFIRMED_EMAILS,
   canSettleCheck,
   confirmOpener,
@@ -42,12 +41,13 @@ describe('a release that failed or never answered', () => {
 });
 
 describe('the lines under Released', () => {
-  const sent: EmailOutcome = { state: 'sent', sent: 21, skipped: 0, failed: 0 };
+  const sent: EmailOutcome = { state: 'sent', sent: 21, skipped: 0, failed: 0, failedIds: [], unsure: 0, inProgress: 0 };
+  const partial: EmailOutcome = { state: 'sent', sent: 18, skipped: 0, failed: 3, failedIds: ['a', 'b', 'c'], unsure: 0, inProgress: 0 };
   const failed: EmailOutcome = { state: 'failed' };
-  it('adds the partial-send warning beside the release-copy line', () => {
-    expect(releasedLines({ emailLine: emailLine(sent), emails: sent, rel: 'idle' })).toEqual(['21 emails sent.']);
-    expect(releasedLines({ emailLine: emailLine(failed), emails: failed, rel: 'idle' })).toEqual(["Decisions are out, but the emails didn't send.", PARTIAL_EMAILS]);
-    expect(PARTIAL_EMAILS).toBe("Decisions are released. We could not confirm that every email went out: some may have. Don't release again.");
+  it('shows only the true emails line, with no "some may have gone out" guess', () => {
+    expect(releasedLines({ emailLine: emailLine(sent), emails: sent, rel: 'idle' })).toEqual(['All 21 emails sent.']);
+    expect(releasedLines({ emailLine: emailLine(partial), emails: partial, rel: 'idle' })).toEqual(["18 of 21 emails sent. 3 didn't."]);
+    expect(releasedLines({ emailLine: emailLine(failed), emails: failed, rel: 'idle' })).toEqual(["Decisions are out, but the emails didn't send."]);
   });
 
   it('points to a reload when the release never answered but went out', () => {

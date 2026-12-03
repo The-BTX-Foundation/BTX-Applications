@@ -97,7 +97,7 @@ type Note = { text: string; ok: boolean };
  */
 type BoardAsk = { kind: 'rebal' | 'pair'; text: string; lines: string[]; go: string; n: number; sig: string; changed: boolean };
 /** The Teams-links preview on screen, with its counts and `sig`; `changed` as above. */
-type LinksPreview = { text: string; toMake: number; toEmail: number; sig: string; changed: boolean };
+type LinksPreview = { text: string; toMake: number; toEmail: number; sig: string; changed: boolean; /** The server's plan fingerprint (live). */ fp: string };
 
 const DEMO_MK = 'Ops Hub makes a Teams meeting from meetings@ for each one and emails the link to the student and both interviewers.';
 const ALL_LINKS = 'Every paired interview ahead already has a Teams link, and everyone has had it by email.';
@@ -284,7 +284,7 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
   }
 
   /** The Teams-links preview from the server's answer. */
-  const fromTeams = (p: TeamsPreview): LinksPreview => ({ text: p.confirm, toMake: p.toMake, toEmail: p.toEmail, sig: linksSig(p), changed: false });
+  const fromTeams = (p: TeamsPreview): LinksPreview => ({ text: p.confirm, toMake: p.toMake, toEmail: p.toEmail, sig: linksSig(p), changed: false, fp: p.fingerprint });
 
   // ---------- Gold card and the Teams-links sheet ----------
 
@@ -301,7 +301,7 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
     setLinksNote(null);
     if (!live) {
       const n = missing.length;
-      setPreview({ text: n ? DEMO_MK : ALL_LINKS, toMake: n, toEmail: n, sig: '', changed: false });
+      setPreview({ text: n ? DEMO_MK : ALL_LINKS, toMake: n, toEmail: n, sig: '', changed: false, fp: '' });
       setConfirm('mk');
       opened('#iz-mkq');
       return;
@@ -342,6 +342,7 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
       return;
     }
     const shownSig = preview?.sig;
+    const shownFp = preview?.fp;
     const c = await call('mkcheck', previewLinksLive, { write: false, sends: false });
     if (c.kind === 'locked') return;
     if (c.kind === 'fail') {
@@ -350,17 +351,19 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
       return putLinks({ text: c.message, ok: false });
     }
     const now = fromTeams(c.value);
-    if (now.sig !== shownSig || !linksGo(now)) {
+    if (now.sig !== shownSig || now.fp !== shownFp || !linksGo(now)) {
       setPreview({ ...now, changed: true });
       say(`${CHANGED} ${now.text}`);
       opened('#iz-mkq');
       return;
     }
-    const r = await call('mk', makeLinksLive, { write: true, sends: true });
+    // The server compares its own fresh plan with the one shown and does nothing when it differs.
+    const r = await call('mk', () => makeLinksLive(now.fp), { write: true, sends: true });
     if (r.kind === 'locked') return;
     setConfirm(null);
     setPreview(null);
     if (r.kind === 'ok') putLinks({ text: r.value.message, ok: noteOk(r.value.message) });
+    else if (r.message === CHANGED) putLinks({ text: CHANGED, ok: false });
     else putLinks({ text: sentFail(r.message, 'Some links or emails may already have gone out, so check the list before trying again.'), ok: false });
   }
 
@@ -732,11 +735,14 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
     if (gate.locked()) return say(STILL_SAVING);
     const cycle = d.cycleId ?? '';
     let now: BoardAsk | null;
+    // The rechecked plan's fingerprint (the same moves as shown once the sigs match): the server refuses any other plan.
+    let fp = '';
     if (ask.kind === 'rebal') {
       const c = await call('rebalcheck', () => previewRebalanceLive(cycle), { write: false, sends: false });
       if (c.kind === 'locked') return;
       if (c.kind === 'fail') return putBoard({ text: c.message, ok: false });
       now = rebalAsk(c.value.moves, c.value.message);
+      fp = c.value.fingerprint;
     } else {
       const c = await call('paircheck', previewPairingLive, { write: false, sends: false });
       if (c.kind === 'locked') return;
@@ -751,9 +757,10 @@ export function InterviewsBoard({ view, live }: { view: InterviewsView; live: bo
       return;
     }
     if (ask.kind === 'rebal') {
-      const r = await call('rebal', () => rebalanceLive(cycle), { write: true, sends: true });
+      const r = await call('rebal', () => rebalanceLive(cycle, fp), { write: true, sends: true });
       if (r.kind === 'locked') return;
       if (r.kind === 'ok') putBoard({ text: r.value.message, ok: noteOk(r.value.message) });
+      else if (r.message === CHANGED) putBoard({ text: CHANGED, ok: false });
       else putBoard({ text: sentFail(r.message, 'Some emails may already have gone out.'), ok: false });
     } else {
       const r = await call('pair', rerunPairingLive, { write: true, sends: false });

@@ -7,12 +7,12 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: vi.fn(), replace: vi.fn() }), usePathname: () => '/scholarships/selection' }));
 vi.mock('next/link', () => ({ default: ({ href, children, ...p }: { href: string; children: unknown }) => createElement('a', { href, ...p }, children as never) }));
-vi.mock('@/lib/actions/selection', () => ({ recordAward: vi.fn(), undoAward: vi.fn(), releaseAndNotify: vi.fn() }));
+vi.mock('@/lib/actions/selection', () => ({ recordAward: vi.fn(), undoAward: vi.fn(), releaseAndNotify: vi.fn(), resendDecisionEmails: vi.fn() }));
 
 import { SelectionBoard, SlGo } from '@/components/selection/selection-board';
 import { UNDO_RULE, mainConfirmBody } from '@/lib/selection-map';
 import type { SelectionView, SlAward } from '@/lib/selection-view';
-import { SL_VIEW_MEETING, SL_VIEW_STRESS, SL_VIEW_TODAY } from '@/mock/selection-view';
+import { SL_VIEW_MEETING, SL_VIEW_PARTIAL, SL_VIEW_STRESS, SL_VIEW_TODAY } from '@/mock/selection-view';
 
 const html = (view: SelectionView, live = true) => renderToStaticMarkup(createElement(SelectionBoard, { view, live }));
 const text = (h: string) => h.replace(/<[^>]+>/g, ' ').replace(/&#x27;|&#39;/g, "'").replace(/\s+/g, ' ');
@@ -93,5 +93,37 @@ describe('a confirm go button', () => {
     expect(h).toContain('aria-disabled="true"');
     expect(h).toContain('aria-describedby="sl-cfr-t"');
     expect(h).toContain('data-k="confirmRelease"');
+  });
+});
+
+describe("Send the ones that didn't go", () => {
+  it('mock ?demo=partial: the true count and the button, for an admin', () => {
+    const h = html(SL_VIEW_PARTIAL, false);
+    expect(text(h)).toContain("18 of 21 emails sent. 3 didn't.");
+    expect(text(h)).toContain("Send the 3 that didn't go");
+    expect(h).toContain('data-k="resend"');
+    expect(text(h)).not.toContain('some may have');
+  });
+
+  it('never for a board member without admin rights', () => {
+    const h = html({ ...SL_VIEW_PARTIAL, caps: { record: true, undo: true, release: false } }, false);
+    expect(h).not.toContain('data-k="resend"');
+  });
+
+  it('live starts from the loaded outcome, so the line and the button survive a reload', () => {
+    const view: SelectionView = { ...SL_VIEW_PARTIAL, caps: { record: true, undo: true, release: true } };
+    const h = html(view, true);
+    expect(text(h)).toContain("18 of 21 emails sent. 3 didn't.");
+    expect(h).toContain('data-k="resend"');
+  });
+
+  it('shows emails still sending without a button, and an unreadable log as its own line', () => {
+    const sending: SelectionView = { ...SL_VIEW_PARTIAL, emails: { state: 'sent', sent: 18, skipped: 0, failed: 0, failedIds: [], unsure: 0, inProgress: 3 } };
+    const h = html(sending, true);
+    expect(text(h)).toContain('18 of 21 emails sent. 3 are still sending.');
+    expect(h).not.toContain('data-k="resend"');
+    const unchecked = html({ ...SL_VIEW_PARTIAL, emails: { state: 'unchecked' } }, true);
+    expect(text(unchecked)).toContain("Couldn't check the emails. Reload the page to check.");
+    expect(unchecked).not.toContain('data-k="resend"');
   });
 });

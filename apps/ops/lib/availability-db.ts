@@ -11,7 +11,7 @@ type Q = PromiseLike<Res> & {
   limit: (n: number) => Q;
   range: (from: number, to: number) => Q;
 };
-type Loose = { from: (t: string) => { select: (cols: string) => Q } };
+type Loose = { from: (t: string) => { select: (cols: string) => Q }; rpc: (fn: string, args: Record<string, unknown>) => PromiseLike<{ data: unknown; error: unknown }> };
 
 /** Rows per page, and the most a paged read will gather before refusing a partial list. */
 const PAGE = 1000;
@@ -48,5 +48,12 @@ async function all(table: string, select: string, o: AvReadOpts): Promise<Row[]>
   }
 }
 
+// One database function call; its rows (a set-returning function gives a list). Throws when the database says no.
+async function rpc(fn: string, args: Record<string, unknown>): Promise<Row[]> {
+  const { data, error } = await ((await sessionClient()) as unknown as Loose).rpc(fn, args);
+  if (error) throw error;
+  return Array.isArray(data) ? (data as Row[]) : [];
+}
+
 /** The reader live mode uses. */
-export const avSessionReader: AvReader = { rows, all };
+export const avSessionReader: AvReader = { rows, all, rpc };

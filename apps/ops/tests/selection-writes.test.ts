@@ -2,9 +2,9 @@
 // refused, failed or unknown; releaseAndNotify (it emails every applicant) is called at most once per page visit, never
 // twice from one click, never retried after a failure or a timeout.
 import { describe, expect, it, vi } from 'vitest';
-import { DECISION_NOTE, guarded, newGuard, runRelease, writeRecord, writeUndo, type SlActions } from '@/components/selection/selection-writes';
+import { DECISION_NOTE, guarded, newGuard, runRelease, runResend, writeRecord, writeUndo, type SlActions } from '@/components/selection/selection-writes';
 
-const OUT = { state: 'sent' as const, sent: 3, skipped: 0, failed: 0 };
+const OUT = { state: 'sent' as const, sent: 3, skipped: 0, failed: 0, failedIds: [], unsure: 0, inProgress: 0 };
 const input = { cycleId: 'c1', applicationId: 'p1', code: 'APP-1', name: 'A', kind: 'main' as const, awardName: 'BTX Legacy Scholarship', amountCents: 250000 };
 
 // Stand-in actions; each test overrides what it needs.
@@ -67,5 +67,23 @@ describe('runRelease', () => {
   it('reports the emails line data when it worked', async () => {
     const r = await runRelease(acts(), 'c1', newGuard());
     expect(r).toEqual({ kind: 'released', releasedAt: '2026-11-25T01:00:00Z', already: false, emails: OUT });
+  });
+});
+
+describe('runResend', () => {
+  const partial = { state: 'sent' as const, sent: 2, skipped: 19, failed: 0, failedIds: [], unsure: 0, inProgress: 0 };
+  it('runs one call at a time, and may run again once it settles (the server never sends twice)', async () => {
+    const resend = vi.fn(async () => ({ ok: true as const, emails: partial }));
+    const g = newGuard();
+    const [x, y] = await Promise.all([runResend(resend, 'c1', g), runResend(resend, 'c1', g)]);
+    expect([x.kind, y.kind].sort()).toEqual(['busy', 'sent']);
+    expect(resend).toHaveBeenCalledTimes(1);
+    expect(await runResend(resend, 'c1', g)).toEqual({ kind: 'sent', emails: partial });
+    expect(resend).toHaveBeenCalledTimes(2);
+  });
+  it('passes a refusal through, and a throw or no answer is unknown (never "sent")', async () => {
+    expect(await runResend(async () => ({ ok: false as const, message: 'Emails can only be sent for the current cycle.' }), 'c1', newGuard())).toEqual({ kind: 'refused', message: 'Emails can only be sent for the current cycle.' });
+    expect((await runResend(async () => { throw new Error('x'); }, 'c1', newGuard())).kind).toBe('unknown');
+    expect((await runResend(() => new Promise(() => {}), 'c1', newGuard(), 10)).kind).toBe('unknown');
   });
 });

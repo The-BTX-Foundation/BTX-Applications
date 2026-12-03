@@ -10,9 +10,10 @@ export const dynamic = 'force-dynamic';
 export default async function ShellLayout({ children }: { children: React.ReactNode }) {
   const user = await requireStaff();
   // Live: the gold counts come from the tables; mock mode passes nothing and the shell shows its sample counts.
-  const counts = await loadNavCounts();
+  // The same read carries the published cycle's name for the sidebar's Cycle entry.
+  const nav = await loadNavCounts();
   return (
-    <Shell user={{ name: user.name, initials: user.initials, roleText: user.roleText }} counts={counts}>
+    <Shell user={{ name: user.name, initials: user.initials, roleText: user.roleText }} counts={nav?.counts} cycleTerm={nav?.cycleTerm}>
       {children}
     </Shell>
   );

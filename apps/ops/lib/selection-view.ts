@@ -1,6 +1,7 @@
 // The Selection page's data in one shape (Ops Hub refresh, demo p-selection). The loader (lib/selection-view-loader.ts)
 // fills it from the mock sample (mock/selection-view.ts) or the live tables (lib/selection-live.ts), and the client board
 // (components/selection/selection-board.tsx) draws it. Types only.
+import type { EmailOutcome } from './release-copy';
 //
 // The ranking only ever holds applications whose two interview scores are both published (the database view
 // application_score_summary counts published scores only, and the score rows are read with published = true). Nothing
@@ -105,6 +106,11 @@ export type SelectionView = {
   caps: SlCaps;
   /** Mock ?demo=failsave: the first try of each write fails (never set live). */
   failFirst: boolean;
+  /**
+   * The decision emails, once decisions are released, for admins only (board members never get it): live, read from
+   * email_log (lib/selection-live.ts; `unchecked` when that read failed); mock, only `?demo=partial`.
+   */
+  emails?: EmailOutcome;
 };
 
 /** The page, or the whole-page "didn't load" card (mock ?demo=failed only). */
