@@ -12,8 +12,9 @@
 //   that lands in between makes the UPDATE match no row. Undo is the same call with the earlier value.
 // - publishCycleNow / unpublishCycleNow: flip the status only (never the settings). Publish also runs validateForm on the
 //   row (a draft whose dates are out of order stays a draft). Unpublish is refused once applications have opened
-//   (students may have started one: staff can only see submitted applications) and whenever any submitted application
-//   exists. Nothing here emails anyone or touches applications.
+//   and whenever the cycle has any application (lib/cycle-settings-count.ts: every status once migration
+//   20261203120100 is in, else the submitted ones staff can read). Nothing here emails anyone or touches applications.
+// A save the database refuses with one of the date-order checks answers in the page's own words for that rule.
 // Each answer carries the saved row, so the page shows what the server holds. Mock mode (no Supabase env) never calls these.
 import { revalidatePath } from 'next/cache';
 import { hasSupabaseEnv } from '@btx/data';
@@ -21,6 +22,7 @@ import { sessionClient } from './supabase-server';
 import { canPublish, canUnpublish, missingForPublish, rowToForm, validateForm, type CycleRow, type FieldErrors } from './cycle-settings';
 import { NOT_ALLOWED, planFieldSave, readPatch } from './cycle-settings-merge';
 import { hasOpened } from './cycle-settings-rows';
+import { cycleApplicationCount, type CountClient } from './cycle-settings-count';
 
 /** A write's answer: the cycle as saved, or a plain sentence (with the field it is about, and `stale` when the page is behind). */
 export type FieldsResult = { ok: true; row: CycleRow } | { ok: false; message: string; stale?: boolean; errors?: FieldErrors };
@@ -39,9 +41,15 @@ const NO_LIVE = 'Cycle settings are not connected here.';
 const CHANGED = 'This cycle changed while you were editing. Reload and try again.';
 const OPENED = 'Applications are already open, so this cycle stays published. To stop early, move the deadline.';
 const SUBMITTED = 'Students have submitted applications, so this cycle stays published. To stop early, move the deadline.';
+const STARTED = 'Students have started applications, so this cycle stays published. To stop early, move the deadline.';
+// The two date-order rules the database also holds (migration 20261203120100), in the page's own words (validateForm).
+const DATE_RULES: [string, string][] = [
+  ['cycles_interviews_after_deadline', 'Interviews start on or after the deadline.'],
+  ['cycles_decision_after_interviews', 'The decision comes on or after the last interview.'],
+];
 
 type Client = Awaited<ReturnType<typeof sessionClient>>;
-type DbError = { code?: string } | null;
+type DbError = { code?: string; message?: string } | null;
 /** The cycle as read here: the row plus the updated_at the save's UPDATE must still match. */
 type ReadRow = CycleRow & { updated_at: string };
 
@@ -66,6 +74,9 @@ async function current(client: Client, id: string): Promise<ReadRow | null> {
 // published or unpublished, in between.
 function oneRow(data: unknown, error: DbError, onCode: Record<string, string> = {}): FieldsResult {
   if (error) {
+    // A date-order check the page should have caught first (another admin's change in between): the page's own words.
+    const rule = error.code === '23514' ? DATE_RULES.find(([name]) => String(error.message ?? '').includes(name)) : undefined;
+    if (rule) return { ok: false, message: rule[1] };
     const msg = error.code ? onCode[error.code] : undefined;
     if (msg) return { ok: false, message: msg };
     console.error('[cycle-settings] write failed', { table: 'cycles', code: error.code ?? 'unknown' });
@@ -159,10 +170,10 @@ export async function unpublishCycleNow(id: unknown): Promise<FieldsResult> {
     const rule = canUnpublish({ status: cur.status, applications: 0 });
     if (!rule.ok) return { ok: false, message: rule.message };
     if (hasOpened(cur.opens_at, Date.now())) return { ok: false, message: OPENED };
-    // Submitted applications in the cycle (the only ones staff can read).
-    const { count, error: e1 } = await who.client.from('applications').select('id', { count: 'exact', head: true }).eq('cycle_id', id);
-    if (e1) throw e1;
-    if (count === null || count > 0) return { ok: false, message: count === null ? FAILED : SUBMITTED };
+    // Every application in the cycle (cycle_application_count, drafts included) once the migration is in; until then
+    // the submitted ones, the only ones staff can read. A failed count throws: a refusal, never a zero.
+    const apps = await cycleApplicationCount(who.client as unknown as CountClient, id, true);
+    if (apps.count > 0) return { ok: false, message: apps.exact ? STARTED : SUBMITTED };
     const { data, error } = await who.client.from('cycles').update({ status: 'draft' }).eq('id', id).eq('status', 'published').select(COLUMNS);
     return oneRow(data, error);
   } catch (e) {

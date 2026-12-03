@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sendMail, type Mail, type SendResult } from '@btx/emails';
 
 type Send = (mail: Mail, from?: string) => Promise<SendResult>;
-import { lastSent, sendBookingInvites, sendDecisionEmails, sendStaffInvite, type Deps } from '@/lib/email/send';
+import { claimState, lastSent, sendBookingInvites, sendDecisionEmails, sendStaffInvite, type Deps } from '@/lib/email/send';
 import type { ApplicantRow, AwardRow, ClaimRow, CycleRow, EmailKind, EmailStore, LogRow } from '@/lib/email/store';
 
 // An in-memory store with the same "never twice" rule as the database's unique index.
-function fakeStore(init: { cycle?: Partial<CycleRow> | null; applicants?: ApplicantRow[]; booked?: string[]; awards?: AwardRow[]; log?: (ClaimRow & { sent_at?: string })[] }) {
+function fakeStore(init: { cycle?: Partial<CycleRow> | null; applicants?: ApplicantRow[]; booked?: string[]; awards?: AwardRow[]; log?: (ClaimRow & { sent_at?: string; resend_id?: string | null })[] }) {
   const cycle: CycleRow | null =
     init.cycle === null
       ? null
@@ -29,6 +29,14 @@ function fakeStore(init: { cycle?: Partial<CycleRow> | null; applicants?: Applic
     },
     setResendId: async (id, rid) => { rows.find((r) => r.id === id)!.resend_id = rid; },
     release: async (id) => { rows.splice(rows.findIndex((r) => r.id === id), 1); },
+    claimRows: async (kinds, c) =>
+      rows.filter((r) => kinds.includes(r.kind) && r.cycle_id === c && r.application_id).map((r) => ({ id: r.id, kind: r.kind, application_id: r.application_id!, resend_id: r.resend_id, sent_at: r.sent_at })),
+    swapResendId: async (id, prev, next) => {
+      const r = rows.find((x) => x.id === id && x.resend_id === prev);
+      if (!r) return false;
+      r.resend_id = next;
+      return true;
+    },
     log: async (kind, c) => rows.filter((r) => r.kind === kind && (!c || r.cycle_id === c)).sort((a, b) => b.sent_at.localeCompare(a.sent_at)) as LogRow[],
   };
   return { store, rows };
@@ -219,6 +227,215 @@ describe('sendDecisionEmails', () => {
     const send = okSend();
     expect(await sendDecisionEmails('c1', deps(store, send))).toMatchObject({ sent: 0 });
     expect(await sendDecisionEmails('c1', { ...deps(store, send), isAdmin: async () => false })).toEqual({ ok: false, reason: 'not-admin' });
+  });
+});
+
+describe('decision emails after a partial failure', () => {
+  const NOW = '2026-11-09T14:02:00Z';
+  const minsAgo = (m: number) => new Date(Date.parse(NOW) - m * 60_000).toISOString();
+  const released = { decisions_released_at: '2026-11-08T12:00:00Z' };
+  const applicants = [person('w1', 'Ebony Coleman'), person('n1', 'Marcus Lee'), person('n2', 'Priya Shah'), person('n3', 'Sam Ortiz')];
+  const awards: AwardRow[] = [{ application_id: 'w1', award_name: 'Legacy', amount_cents: 200000, kind: 'main' }];
+  const to = (send: ReturnType<typeof okSend>) => send.mock.calls.map((c) => c[0].to.split('@')[0]);
+  // A sender that fails for one address with `reason`, and sends the rest.
+  const failFor = (who: string, reason: string) => vi.fn<Send>(async (m) => (m.to.startsWith(`${who}@`) ? { sent: false, reason } : { sent: true, id: `rs_${m.to.split('@')[0]}` }));
+
+  it("one student's failed send does not stop the others; the counts and ids are right", async () => {
+    const { store, rows } = fakeStore({ applicants, awards, cycle: released });
+    const send = failFor('n1', 'resend-500');
+    const r = await sendDecisionEmails('c1', deps(store, send));
+    expect(r).toMatchObject({ ok: true, sent: 3, skipped: 0, failed: 1, failedIds: ['n1'], unsure: 0 });
+    expect(to(send)).toEqual(['w1', 'n1', 'n2', 'n3']);
+    // A 5xx may have gone out: the row is kept (marked unsure), never given back.
+    expect(rows.find((x) => x.application_id === 'n1')?.resend_id).toMatch(/^unsure:/);
+  });
+
+  it('a thrown claim for one student does not stop the others', async () => {
+    const { store } = fakeStore({ applicants, awards, cycle: released });
+    const send = okSend();
+    const broken = { ...store, claim: async (row: ClaimRow) => (row.application_id === 'n2' ? Promise.reject(new Error('db down')) : store.claim(row)) };
+    const r = await sendDecisionEmails('c1', deps(broken, send));
+    expect(r).toMatchObject({ sent: 3, failed: 1, failedIds: ['n2'] });
+    expect(to(send)).toEqual(['w1', 'n1', 'n3']);
+  });
+
+  it('gives the row back only when Resend refused that very request (a 4xx other than 409)', async () => {
+    const a = fakeStore({ applicants, awards, cycle: released });
+    await sendDecisionEmails('c1', deps(a.store, failFor('n1', 'resend-422')));
+    expect(a.rows.some((x) => x.application_id === 'n1')).toBe(false);
+    const b = fakeStore({ applicants, awards, cycle: released });
+    await sendDecisionEmails('c1', deps(b.store, failFor('n1', 'resend-409')));
+    expect(b.rows.find((x) => x.application_id === 'n1')?.resend_id).toMatch(/^unsure:/);
+    const c = fakeStore({ applicants, awards, cycle: released });
+    await sendDecisionEmails('c1', deps(c.store, failFor('n1', 'network')));
+    expect(c.rows.find((x) => x.application_id === 'n1')?.resend_id).toMatch(/^unsure:/);
+  });
+
+  it('a bookkeeping failure after Resend took the email counts as sent, and the email is not sent again', async () => {
+    const { store, rows } = fakeStore({ applicants, awards, cycle: released });
+    const send = okSend();
+    const broken = { ...store, setResendId: async () => Promise.reject(new Error('db down')) };
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const r = await sendDecisionEmails('c1', deps(broken, send));
+    expect(r).toMatchObject({ sent: 4, failed: 0, failedIds: [] });
+    expect(err).toHaveBeenCalledWith('[email] log row not updated', { table: 'email_log', step: 'sent' });
+    // The row stays claimed: the release and the resend minutes later both leave it alone.
+    expect(rows).toHaveLength(4);
+    expect(await sendDecisionEmails('c1', deps(store, send))).toMatchObject({ sent: 0, skipped: 0, inProgress: 4, failed: 0 });
+    expect(await sendDecisionEmails('c1', deps(store, send), { retryStale: true })).toMatchObject({ sent: 0, inProgress: 4 });
+    expect(send).toHaveBeenCalledTimes(4);
+    err.mockRestore();
+  });
+
+  it('retries a stale claim (no Resend id, over 10 minutes old) with the same idempotency key, in place', async () => {
+    const { store, rows } = fakeStore({
+      applicants,
+      awards,
+      cycle: released,
+      log: [
+        { kind: 'won', cycle_id: 'c1', application_id: 'w1', to_address: 'w1@terpmail.umd.edu', resend_id: 'rs_old', sent_at: minsAgo(30) },
+        { kind: 'not-picked', cycle_id: 'c1', application_id: 'n1', to_address: 'n1@terpmail.umd.edu', resend_id: null, sent_at: minsAgo(11) },
+        { kind: 'not-picked', cycle_id: 'c1', application_id: 'n2', to_address: 'n2@terpmail.umd.edu', resend_id: 'rs_old2', sent_at: minsAgo(30) },
+        { kind: 'not-picked', cycle_id: 'c1', application_id: 'n3', to_address: 'n3@terpmail.umd.edu', resend_id: 'rs_old3', sent_at: minsAgo(30) },
+      ],
+    });
+    // Without retryStale (the release) the stale row is reported as not sent, and left alone.
+    const send = okSend();
+    expect(await sendDecisionEmails('c1', deps(store, send))).toMatchObject({ sent: 0, skipped: 3, failed: 1, failedIds: ['n1'] });
+    expect(send).not.toHaveBeenCalled();
+    // The admin's resend retries it, with the first try's key, and keeps the one row.
+    const r = await sendDecisionEmails('c1', deps(store, send), { retryStale: true });
+    expect(r).toMatchObject({ sent: 1, skipped: 3, failed: 0, failedIds: [] });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toMatchObject({ to: 'n1@terpmail.umd.edu', idempotencyKey: 'not-picked-n1' });
+    expect(rows.filter((x) => x.application_id === 'n1')).toHaveLength(1);
+    expect(rows.find((x) => x.application_id === 'n1')?.resend_id).toBe('rs_1');
+  });
+
+  it('a first try and its retry use the same idempotency key', async () => {
+    const { store } = fakeStore({ applicants, awards, cycle: released });
+    const first = failFor('n1', 'network');
+    await sendDecisionEmails('c1', deps(store, first));
+    const again = okSend();
+    await sendDecisionEmails('c1', deps(store, again), { retryStale: true });
+    const keyOf = (send: ReturnType<typeof okSend>) => send.mock.calls.find((c) => c[0].to.startsWith('n1@'))?.[0].idempotencyKey;
+    expect(keyOf(again)).toBe(keyOf(first));
+    expect(keyOf(again)).toBe('not-picked-n1');
+    expect(again).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a fresh claim (under 10 minutes): another run may still be sending it', async () => {
+    const { store } = fakeStore({
+      applicants: [person('n1', 'Marcus Lee')],
+      cycle: released,
+      log: [{ kind: 'not-picked', cycle_id: 'c1', application_id: 'n1', to_address: 'n1@terpmail.umd.edu', resend_id: null, sent_at: minsAgo(5) }],
+    });
+    const send = okSend();
+    expect(await sendDecisionEmails('c1', deps(store, send), { retryStale: true })).toMatchObject({ sent: 0, skipped: 0, inProgress: 1, failed: 0 });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('never retries an unconfirmed try over 23 hours old (Resend may have forgotten the key)', async () => {
+    const { store } = fakeStore({
+      applicants: [person('n1', 'Marcus Lee')],
+      cycle: released,
+      log: [{ kind: 'not-picked', cycle_id: 'c1', application_id: 'n1', to_address: 'n1@terpmail.umd.edu', resend_id: 'unsure:2026-11-08T14:00:00Z', sent_at: minsAgo(24 * 60) }],
+    });
+    const send = okSend();
+    expect(await sendDecisionEmails('c1', deps(store, send), { retryStale: true })).toMatchObject({ sent: 0, failed: 0, unsure: 1, failedIds: [] });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('a failed retry keeps its row, even on a 4xx (the first try may still have gone out)', async () => {
+    const { store, rows } = fakeStore({
+      applicants: [person('n1', 'Marcus Lee')],
+      cycle: released,
+      log: [{ kind: 'not-picked', cycle_id: 'c1', application_id: 'n1', to_address: 'n1@terpmail.umd.edu', resend_id: `unsure:${minsAgo(2)}`, sent_at: minsAgo(3) }],
+    });
+    const r = await sendDecisionEmails('c1', deps(store, failFor('n1', 'resend-422')), { retryStale: true });
+    expect(r).toMatchObject({ sent: 0, failed: 1, failedIds: ['n1'] });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].resend_id).toMatch(/^unsure:/);
+  });
+
+  it('two runs never retry the same row: the one that loses the take-over sends nothing', async () => {
+    const { store } = fakeStore({
+      applicants: [person('n1', 'Marcus Lee')],
+      cycle: released,
+      log: [{ kind: 'not-picked', cycle_id: 'c1', application_id: 'n1', to_address: 'n1@terpmail.umd.edu', resend_id: null, sent_at: minsAgo(20) }],
+    });
+    const send = okSend();
+    const lost = { ...store, swapResendId: async () => false };
+    expect(await sendDecisionEmails('c1', deps(lost, send), { retryStale: true })).toMatchObject({ sent: 0, skipped: 0, inProgress: 1, failed: 0 });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe('decision emails never contradict an earlier one', () => {
+  const released = { decisions_released_at: '2026-11-08T12:00:00Z' };
+  const log = (kind: 'won' | 'not-picked', id: string, resend_id: string | null = 'rs_old') => ({ kind, cycle_id: 'c1', application_id: id, to_address: `${id}@terpmail.umd.edu`, resend_id, sent_at: '2026-11-09T13:00:00Z' });
+
+  it('"not picked" logged, then an award: no "you won" email; counted as couldn\'t be confirmed', async () => {
+    const { store, rows } = fakeStore({ applicants: [person('a1', 'Ebony Coleman')], awards: [{ application_id: 'a1', award_name: 'Legacy', amount_cents: 1, kind: 'main' }], cycle: released, log: [log('not-picked', 'a1')] });
+    const send = okSend();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const opts of [{}, { retryStale: true }]) {
+      expect(await sendDecisionEmails('c1', deps(store, send), opts)).toMatchObject({ sent: 0, failed: 0, unsure: 1, failedIds: [] });
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(rows).toHaveLength(1);
+    expect(err).toHaveBeenCalledWith('[email] decision kind changed after send', { table: 'email_log', kind: 'won' });
+    err.mockRestore();
+  });
+
+  it('"you won" logged (even unconfirmed), then the award removed: no "not picked" email', async () => {
+    const { store } = fakeStore({ applicants: [person('a1', 'Ebony Coleman')], awards: [], cycle: released, log: [log('won', 'a1', null)] });
+    const send = okSend();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await sendDecisionEmails('c1', deps(store, send), { retryStale: true })).toMatchObject({ sent: 0, unsure: 1 });
+    expect(send).not.toHaveBeenCalled();
+    expect(err).toHaveBeenCalledWith('[email] decision kind changed after send', { table: 'email_log', kind: 'not-picked' });
+    err.mockRestore();
+  });
+
+  it('a claim lost to another run (the unique index) is in progress, never "sent earlier"', async () => {
+    const { store } = fakeStore({ applicants: [person('n1', 'Marcus Lee'), person('n2', 'Priya Shah')], cycle: released });
+    const send = okSend();
+    const raced = { ...store, claim: async (row: ClaimRow) => (row.application_id === 'n1' ? false : store.claim(row)) };
+    expect(await sendDecisionEmails('c1', deps(raced, send))).toMatchObject({ sent: 1, skipped: 0, inProgress: 1, failed: 0 });
+  });
+});
+
+describe('booking invites when a claim cannot be given back', () => {
+  it('counts the student as failed (the stuck claim would block every later run)', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const reason of ['not-configured', 'resend-500']) {
+      const { store } = fakeStore({ applicants: [person('a1', 'Ebony Coleman'), person('a2', 'Marcus Lee')] });
+      const stuck = { ...store, release: async () => Promise.reject(new Error('db down')) };
+      const send = vi.fn<Send>(async (m) => (m.to.startsWith('a1@') ? { sent: false, reason } : { sent: true, id: 'rs_2' }));
+      const r = await sendBookingInvites('c1', deps(stuck, send));
+      expect(r).toMatchObject({ ok: true, sent: 1, failed: 1 });
+    }
+    expect(err).toHaveBeenCalledWith('[email] log row not updated', { table: 'email_log', step: 'give back' });
+    err.mockRestore();
+  });
+});
+
+describe('claimState', () => {
+  const now = new Date('2026-11-09T14:00:00Z');
+  const at = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
+  it('reads each row', () => {
+    expect(claimState({ resend_id: 'rs_1', sent_at: at(60 * 48) }, now)).toBe('sent');
+    expect(claimState({ resend_id: 'sent-no-id', sent_at: at(1) }, now)).toBe('sent');
+    expect(claimState({ resend_id: null, sent_at: at(9) }, now)).toBe('busy');
+    expect(claimState({ resend_id: null, sent_at: at(10) }, now)).toBe('retry');
+    expect(claimState({ resend_id: `retry:${at(5)}`, sent_at: at(60) }, now)).toBe('busy');
+    expect(claimState({ resend_id: `retry:${at(11)}`, sent_at: at(60) }, now)).toBe('retry');
+    expect(claimState({ resend_id: `unsure:${at(0)}`, sent_at: at(1) }, now)).toBe('retry');
+    expect(claimState({ resend_id: `unsure:${at(0)}`, sent_at: at(23 * 60 + 1) }, now)).toBe('unsure');
+    expect(claimState({ resend_id: null, sent_at: at(23 * 60 + 1) }, now)).toBe('unsure');
+    expect(claimState({ resend_id: null, sent_at: 'garbage' }, now)).toBe('unsure');
+    expect(claimState({ resend_id: 'retry:garbage', sent_at: at(30) }, now)).toBe('unsure');
   });
 });
 

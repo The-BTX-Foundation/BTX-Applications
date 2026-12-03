@@ -10,6 +10,8 @@ import { easternDayMinutes, freeMinutes, mergeRanges, toMinuteRange, toRange, ty
 import { freeCountAt, proposeTimes } from './propose-times';
 import { planRebalance, PROTECT_HOURS, rebalanceTargets, type Move, type RebalanceInterview } from './rebalance';
 import { easternToUtc, slotFor } from './pairing-slots';
+import { rebalanceFingerprint } from './plan-fingerprint';
+import { CHANGED as PLAN_CHANGED } from './interviews-map';
 import { readCandidates, readInterviews, readRanges, readStaff, replaceRanges, sessionRole, type Db, type Result } from './pairing-db';
 
 export type { Range } from './free-ranges';
@@ -43,6 +45,15 @@ export type MyAvailability = {
   conflicts: string[];
 };
 
+// The caller's own limit, typed text and sent time: through my_interview_prefs (the text column is owner-only after
+// migration 20261203120100), or straight from the table on a database that does not have the function yet.
+async function readOwnPrefs(db: Db, cycleId: string, userId: string): Promise<{ data: { max_interviews: number | null; availability_text: string | null; availability_sent_at: string | null } | null; error: unknown }> {
+  const f = await db.rpc('my_interview_prefs', { p_cycle_id: cycleId });
+  if (!f.error) return { data: (Array.isArray(f.data) ? f.data[0] : f.data) ?? null, error: null };
+  if (f.error.code !== 'PGRST202' && f.error.code !== '42883') return { data: null, error: f.error };
+  return db.from('board_interview_prefs').select('max_interviews, availability_text, availability_sent_at').eq('cycle_id', cycleId).eq('user_id', userId).maybeSingle();
+}
+
 /** The signed-in board member's own availability, limit, text, sent time and private "students I know". */
 export async function readMyAvailability(db: Db, cycleId: string): Promise<Result<{ availability: MyAvailability }>> {
   const me = await sessionRole(db);
@@ -50,7 +61,7 @@ export async function readMyAvailability(db: Db, cycleId: string): Promise<Resul
   try {
     const [ranges, prefs, conflicts] = await Promise.all([
       readRanges(db, cycleId, me.id),
-      db.from('board_interview_prefs').select('max_interviews, availability_text, availability_sent_at').eq('cycle_id', cycleId).eq('user_id', me.id).maybeSingle(),
+      readOwnPrefs(db, cycleId, me.id),
       // The rules return only the caller's own names, whatever the filter says.
       db.from('board_conflicts').select('name, created_at').eq('cycle_id', cycleId).eq('user_id', me.id).order('created_at', { ascending: true }),
     ]);
@@ -115,11 +126,22 @@ export async function saveMyAvailability(db: Db, cycleId: string, input: SaveAva
   }
   const haveNames = new Set(haveRows.map((h) => h.name.replace(/\s+/g, ' ').trim().toLowerCase()));
   const add = names.filter((n) => !haveNames.has(n.toLowerCase())).map((name) => ({ cycle_id: cycleId, user_id: me.id, name }));
-  if (add.length > 0) {
-    const i = await db.from('board_conflicts').insert(add);
-    if (i.error) return { ok: false, message: SAVE_FAILED };
+  // One row at a time: with the unique index (migration 20261203120100) a name another tab just saved answers 23505,
+  // which means it is already there (success), and the other new names must still save.
+  for (const row of add) {
+    const i = await db.from('board_conflicts').insert(row);
+    if (i.error && i.error.code !== '23505') return { ok: false, message: SAVE_FAILED };
   }
 
+  // The limit, the typed text and the sent time go through save_my_interview_prefs: once the text column is owner-only
+  // (migration 20261203120100) a direct upsert of it is refused, because Postgres needs SELECT on a column to overwrite it.
+  const f = await db.rpc('save_my_interview_prefs', { p_cycle_id: cycleId, p_max: max, p_text: text, p_send: input.send === true });
+  if (!f.error) return { ok: true, ranges: clean.map(toRange), sentAt: (f.data as string | null) ?? null };
+  // Any refusal other than "no such function" is a failed save; only a database without the migration falls back.
+  if (f.error.code !== 'PGRST202' && f.error.code !== '42883') {
+    console.error('[availability] prefs save failed', { table: 'board_interview_prefs', code: f.error.code });
+    return { ok: false, message: SAVE_FAILED };
+  }
   const sentAt = input.send ? new Date().toISOString() : undefined;
   const row: Record<string, unknown> = { cycle_id: cycleId, user_id: me.id, max_interviews: max, availability_text: text || null };
   if (sentAt) row.availability_sent_at = sentAt;
@@ -254,9 +276,11 @@ export async function rebuildProposedTimes(db: Db, cycleId: string, now = new Da
   return { ok: true, removed, added: times.length };
 }
 
-/** Admin only: adds one proposed 30-minute time ("2026-10-15", "14:30" Eastern) inside the interview dates. Students
- * see it once the times are opened. */
-export async function addTime(db: Db, cycleId: string, date: string, time: string, now = new Date()): Promise<Result<{ slotId: string }>> {
+/** Admin only: adds one 30-minute time ("2026-10-15", "14:30" Eastern) inside the interview dates. It is saved already
+ * opened to students (and only this time, never the others) when `openNow` is set OR when the cycle already has an
+ * opened time (the times were sent: a time added after that must not stay hidden by accident, even when the page that
+ * asked was loaded before the send). Otherwise it is a proposed time that "Send times" opens later. `opened` says which. */
+export async function addTime(db: Db, cycleId: string, date: string, time: string, now = new Date(), opts: { openNow?: boolean } = {}): Promise<Result<{ slotId: string; opened: boolean }>> {
   const me = await sessionRole(db);
   if (me.role !== 'admin') return { ok: false, message: 'Only board members with admin rights can add interview times.' };
   const cycle = await cycleWindow(db, cycleId);
@@ -266,14 +290,47 @@ export async function addTime(db: Db, cycleId: string, date: string, time: strin
   if (!slot || !easternToUtc(date, time)) return { ok: false, message: `${date} ${time} is not a valid date and time.` };
   if (date < cycle.interviewStart || date > cycle.interviewEnd) return { ok: false, message: `${date} is outside the interview dates (${cycle.interviewStart} to ${cycle.interviewEnd}).` };
   if (Date.parse(slot.startsAt) <= now.getTime()) return { ok: false, message: `${date} ${time} has already passed.` };
-  const ex = await db.from('interview_slots').select('starts_at, ends_at').eq('cycle_id', cycleId);
+  const ex = await db.from('interview_slots').select('starts_at, ends_at, opened_at').eq('cycle_id', cycleId);
   if (ex.error) return { ok: false, message: SAVE_FAILED };
-  if ((ex.data ?? []).some((s: { starts_at: string; ends_at: string }) => Date.parse(s.starts_at) < Date.parse(slot.endsAt) && Date.parse(slot.startsAt) < Date.parse(s.ends_at))) {
+  const rows = (ex.data ?? []) as { starts_at: string; ends_at: string; opened_at: string | null }[];
+  if (rows.some((s) => Date.parse(s.starts_at) < Date.parse(slot.endsAt) && Date.parse(slot.startsAt) < Date.parse(s.ends_at))) {
     return { ok: false, message: `${date} ${time} overlaps another interview time.` };
   }
-  const ins = await db.from('interview_slots').insert({ cycle_id: cycleId, starts_at: slot.startsAt, ends_at: slot.endsAt, opened_at: null }).select('id').single();
+  // Opened in the same insert (one write, nothing else touched) when the page asked, or the server finds the cycle's
+  // times were already sent. Never opened when neither is true.
+  const sent = await timesWereSent(db, cycleId, rows);
+  if (sent === null) return { ok: false, message: SAVE_FAILED };
+  let opened = opts.openNow === true || sent;
+  const ins = await db
+    .from('interview_slots')
+    .insert({ cycle_id: cycleId, starts_at: slot.startsAt, ends_at: slot.endsAt, opened_at: opened ? new Date().toISOString() : null })
+    .select('id')
+    .single();
   if (ins.error) return { ok: false, message: SAVE_FAILED };
-  return { ok: true, slotId: ins.data.id };
+  const slotId = ins.data.id as string;
+  if (!opened) {
+    // Another admin's "Send times" may have run between the read above and the insert: its opening missed this row.
+    // Look once more now that the row exists; if the times were sent meanwhile, open this time too.
+    const after = await db.from('interview_slots').select('opened_at').eq('cycle_id', cycleId);
+    const others = ((after.data ?? []) as { opened_at: string | null }[]);
+    if (!after.error && (await timesWereSent(db, cycleId, others)) === true) {
+      const u = await db.from('interview_slots').update({ opened_at: new Date().toISOString() }).eq('id', slotId).is('opened_at', null).select('id');
+      if (!u.error) opened = true;
+    }
+  }
+  return { ok: true, slotId, opened };
+}
+
+/**
+ * Whether the cycle's interview times were sent: a time in the cycle is open, or the booking email ("book") went to an
+ * applicant this cycle. The email log stays when every opened time is later removed, so a sent cycle stays sent.
+ * Answers null when the log can't be read (the caller writes nothing).
+ */
+async function timesWereSent(db: Db, cycleId: string, slots: { opened_at: string | null }[]): Promise<boolean | null> {
+  if (slots.some((s) => s.opened_at !== null)) return true;
+  const log = await db.from('email_log').select('id').eq('kind', 'book').eq('cycle_id', cycleId).limit(1);
+  if (log.error) return null;
+  return (log.data ?? []).length > 0;
 }
 
 /** Admin only: removes an interview time nobody holds. A time with booking history stays. */
@@ -366,7 +423,14 @@ export type RebalanceMove = Move & {
 // Admin only: moves future interviews (never one starting within 48 hours) from people over the even target to
 // people under it who may take them (free then, under their limit, not busy, not someone who knows the student).
 // Every interview keeps two people. Returns the moves (with names and times, for the emails) and the counts.
-export async function rebalanceInterviews(db: Db, cycleId: string, now = new Date()): Promise<Result<{ moves: RebalanceMove[]; before: Record<string, number>; after: Record<string, number> }>> {
+// `expected` is the fingerprint of the plan the confirm showed (lib/plan-fingerprint.ts): when given and this fresh
+// plan's fingerprint differs, nothing is written and the answer is `changed` (the page shows the new plan instead).
+export async function rebalanceInterviews(
+  db: Db,
+  cycleId: string,
+  now = new Date(),
+  expected?: string,
+): Promise<Result<{ moves: RebalanceMove[]; before: Record<string, number>; after: Record<string, number> }> | { ok: false; message: string; changed: true }> {
   const me = await sessionRole(db);
   if (me.role !== 'admin') return { ok: false, message: 'Only board members with admin rights can rebalance interviews.' };
   let d: Awaited<ReturnType<typeof fairnessData>>;
@@ -390,6 +454,8 @@ export async function rebalanceInterviews(db: Db, cycleId: string, now = new Dat
   }
   const senders = d.people.filter((p) => p.target !== null).map((p) => ({ userId: p.userId, name: p.name, maxInterviews: p.maxInterviews }));
   const plan = planRebalance({ people: senders, interviews, now });
+  // The server is the gate: a plan that is not the one the confirm showed writes nothing.
+  if (expected !== undefined && rebalanceFingerprint(plan.moves) !== expected) return { ok: false, message: PLAN_CHANGED, changed: true };
   const names = new Map(d.people.map((p) => [p.userId, p.name]));
   const byslot = new Map(d.booked.map((b) => [b.slotId, b]));
   const moves: RebalanceMove[] = [];
@@ -424,8 +490,39 @@ export async function readQuestions(db: Db, cycleId: string): Promise<Result<{ q
   return { ok: true, questions: (r.data ?? []).map((q: { id: string; criterion_key: string | null; position: number; text: string }) => ({ id: q.id, criterionKey: q.criterion_key, position: q.position, text: q.text })) };
 }
 
-/** Admin only: adds a question (no id) at the end of its group, or changes one (text and group). */
-export async function saveQuestion(db: Db, cycleId: string, q: { id?: string; criterionKey: string | null; text: string }): Promise<Result<{ id: string }>> {
+/** The "changed or gone" answers of a question write: `changed` = someone else saved other words since the page read
+ * them; `gone` = the question is no longer there. The writer (lib/questions-writes.ts) turns them into the page's own
+ * conflict and gone lines, and the page reads the server again. */
+export type QuestionRefusal = { ok: false; message: string; code: 'changed' | 'gone' | 'other_cycle' };
+
+/** Someone else changed the question since this page read it (the page's own conflict wording). */
+export const QUESTION_CHANGED = 'Someone else changed this question, so your words were not saved.';
+/** The question is no longer there. */
+export const QUESTION_GONE = 'That question is gone.';
+/** The question (or the page's cycle) is not the cycle the Questions page is on now. */
+export const QUESTION_OTHER_CYCLE = 'This is not the current cycle. Reload the page.';
+
+/** A reorder refused because the group changed under it (nothing moved). */
+export const QUESTIONS_MOVED = 'The questions changed. Try again.';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Admin only: adds a question (no `id`) at the end of its group, or changes one (text and group).
+ *
+ * Add: `newId` is the id the browser made for this add; it is inserted as the row's id, so a retry of the same add after
+ * a lost answer sends the same id and a duplicate-key error (23505) means the first try saved: the row is read back and,
+ * when it is in this cycle, the answer is ok with that id (never a twin).
+ *
+ * Edit: with `expectedText` (the words the page last read), the row is written only while it still holds exactly those
+ * words. Zero rows back is "changed or gone": the row is read again to say which, and a row that already holds the new
+ * words (a first try that landed late) counts as saved.
+ */
+export async function saveQuestion(
+  db: Db,
+  cycleId: string,
+  q: { id?: string; newId?: string; criterionKey: string | null; text: string; expectedText?: string },
+): Promise<Result<{ id: string }> | QuestionRefusal> {
   const me = await sessionRole(db);
   if (me.role !== 'admin') return { ok: false, message: ADMIN_ONLY };
   const text = q.text.trim();
@@ -437,26 +534,51 @@ export async function saveQuestion(db: Db, cycleId: string, q: { id?: string; cr
     if (!k.data) return { ok: false, message: 'Pick one of the scoring criteria.' };
   }
   if (q.id) {
-    const u = await db.from('interview_questions').update({ text, criterion_key: q.criterionKey }).eq('id', q.id).eq('cycle_id', cycleId).select('id');
-    if (u.error) return { ok: false, message: SAVE_FAILED };
-    if ((u.data ?? []).length === 0) return { ok: false, message: 'That question is gone.' };
-    return { ok: true, id: q.id };
+    let u = db.from('interview_questions').update({ text, criterion_key: q.criterionKey }).eq('id', q.id).eq('cycle_id', cycleId);
+    // The optimistic lock: only while the row still holds the words the page started from.
+    if (q.expectedText !== undefined) u = u.eq('text', q.expectedText);
+    const r = await u.select('id');
+    if (r.error) return { ok: false, message: SAVE_FAILED };
+    if ((r.data ?? []).length === 1) return { ok: true, id: q.id };
+    if (q.expectedText === undefined) return { ok: false, message: QUESTION_GONE, code: 'gone' };
+    // Zero rows: say whether it changed or is gone. "Already these words" is checked first (a repeat that landed late).
+    const now = await db.from('interview_questions').select('id, text').eq('id', q.id).eq('cycle_id', cycleId).maybeSingle();
+    if (now.error) return { ok: false, message: SAVE_FAILED };
+    if (!now.data) return { ok: false, message: QUESTION_GONE, code: 'gone' };
+    if (String(now.data.text) === text) return { ok: true, id: q.id };
+    return { ok: false, message: QUESTION_CHANGED, code: 'changed' };
   }
+  if (q.newId !== undefined && !UUID.test(q.newId)) return { ok: false, message: SAVE_FAILED };
   const last = await db.from('interview_questions').select('position').eq('cycle_id', cycleId).order('position', { ascending: false }).limit(1).maybeSingle();
   if (last.error) return { ok: false, message: SAVE_FAILED };
-  const ins = await db.from('interview_questions').insert({ cycle_id: cycleId, criterion_key: q.criterionKey, text, position: (last.data?.position ?? 0) + 1 }).select('id').single();
-  if (ins.error) return { ok: false, message: SAVE_FAILED };
-  return { ok: true, id: ins.data.id };
+  const row = { ...(q.newId ? { id: q.newId } : {}), cycle_id: cycleId, criterion_key: q.criterionKey, text, position: (last.data?.position ?? 0) + 1 };
+  const ins = await db.from('interview_questions').insert(row).select('id').single();
+  if (!ins.error) return { ok: true, id: ins.data.id };
+  // The browser's id is already taken: the first try of this same add saved. Same row in this cycle = success.
+  if (q.newId && (ins.error as { code?: string }).code === '23505') {
+    const had = await db.from('interview_questions').select('id, cycle_id').eq('id', q.newId).maybeSingle();
+    if (!had.error && had.data && had.data.cycle_id === cycleId) return { ok: true, id: q.newId };
+  }
+  return { ok: false, message: SAVE_FAILED };
 }
 
-/** Admin only: removes a question. */
-export async function deleteQuestion(db: Db, id: string): Promise<Result> {
+/**
+ * Admin only: removes a question. With `cycleId` (the cycle the Questions page is on) a question from any other cycle is
+ * refused, never removed; a question that no longer exists is "already gone" (what a removal wants).
+ */
+export async function deleteQuestion(db: Db, id: string, cycleId?: string): Promise<Result | QuestionRefusal> {
   const me = await sessionRole(db);
   if (me.role !== 'admin') return { ok: false, message: ADMIN_ONLY };
-  const d = await db.from('interview_questions').delete().eq('id', id).select('id');
-  if (d.error) return { ok: false, message: SAVE_FAILED };
-  if ((d.data ?? []).length === 0) return { ok: false, message: 'That question is already gone.' };
-  return { ok: true };
+  let d = db.from('interview_questions').delete().eq('id', id);
+  if (cycleId !== undefined) d = d.eq('cycle_id', cycleId);
+  const r = await d.select('id');
+  if (r.error) return { ok: false, message: SAVE_FAILED };
+  if ((r.data ?? []).length > 0) return { ok: true };
+  if (cycleId === undefined) return { ok: false, message: 'That question is already gone.' };
+  // Nothing removed: gone, or a question of another cycle (refused, so the writer never counts it as done).
+  const had = await db.from('interview_questions').select('id').eq('id', id).maybeSingle();
+  if (had.error) return { ok: false, message: SAVE_FAILED };
+  return had.data ? { ok: false, message: QUESTION_OTHER_CYCLE, code: 'other_cycle' } : { ok: false, message: 'That question is already gone.' };
 }
 
 // Admin only: moves a question one place up or down inside its group (same criterion). The group's positions are
@@ -488,11 +610,68 @@ export async function moveQuestion(db: Db, id: string, direction: 'up' | 'down')
   return { ok: true };
 }
 
-/** Admin only: adds the 12 starter questions when the cycle has none. */
-export async function seedStarterQuestions(db: Db, cycleId: string): Promise<Result<{ added: number }>> {
+/** Postgres or PostgREST said the function does not exist (the migration is not applied yet). */
+const missingFunction = (e: unknown): boolean => {
+  const code = String((e as { code?: unknown } | null)?.code ?? '');
+  return code === 'PGRST202' || code === '42883';
+};
+
+/**
+ * Admin only: moves a question `steps` places inside its group (negative = up), in one database transaction
+ * (reorder_interview_questions, migration 20261203120000_question_writes.sql). The group is read fresh here and sent
+ * whole; the database refuses a list that is not exactly the group's questions, so a stale list can neither drop nor
+ * duplicate a row. `cycleId` is the cycle the Questions page is on: a question of any other cycle is refused.
+ * Before the migration is applied (the function is missing) it falls back to one-place moves, one after another.
+ */
+export async function reorderQuestion(db: Db, id: string, steps: number, cycleId: string): Promise<Result | QuestionRefusal> {
+  const me = await sessionRole(db);
+  if (me.role !== 'admin') return { ok: false, message: ADMIN_ONLY };
+  if (!Number.isInteger(steps) || Math.abs(steps) > 1000) return { ok: false, message: SAVE_FAILED };
+  if (steps === 0) return { ok: true };
+  const q = await db.from('interview_questions').select('id, cycle_id, criterion_key').eq('id', id).maybeSingle();
+  if (q.error) return { ok: false, message: SAVE_FAILED };
+  if (!q.data) return { ok: false, message: QUESTION_GONE, code: 'gone' };
+  if (q.data.cycle_id !== cycleId) return { ok: false, message: QUESTION_OTHER_CYCLE, code: 'other_cycle' };
+  const key = (q.data.criterion_key ?? null) as string | null;
+  let g = db.from('interview_questions').select('id').eq('cycle_id', cycleId);
+  g = key === null ? g.is('criterion_key', null) : g.eq('criterion_key', key);
+  const group = await g.order('position', { ascending: true }).order('created_at', { ascending: true }).order('id', { ascending: true });
+  if (group.error) return { ok: false, message: SAVE_FAILED };
+  const ids = ((group.data ?? []) as { id: string }[]).map((x) => x.id);
+  const from = ids.indexOf(id);
+  if (from < 0) return { ok: false, message: QUESTION_GONE, code: 'gone' };
+  const to = Math.min(ids.length - 1, Math.max(0, from + steps));
+  if (to === from) return { ok: true };
+  const order = [...ids];
+  order.splice(from, 1);
+  order.splice(to, 0, id);
+  const r = await db.rpc('reorder_interview_questions', { p_cycle: cycleId, p_key: key, p_ids: order });
+  if (!r.error) return { ok: true };
+  if (missingFunction(r.error)) {
+    // Not applied yet: today's one-place moves (not one transaction; the page reads the server again after a failure).
+    const dir = to < from ? 'up' : 'down';
+    for (let k = 0; k < Math.abs(to - from); k += 1) {
+      const m = await moveQuestion(db, id, dir);
+      if (!m.ok) return m;
+    }
+    return { ok: true };
+  }
+  const msg = String((r.error as { message?: unknown }).message ?? '');
+  // The group changed between the read above and the write (a question added, removed or moved): nothing moved.
+  if (msg.includes('questions_changed')) return { ok: false, message: QUESTIONS_MOVED };
+  return { ok: false, message: SAVE_FAILED };
+}
+
+/**
+ * Admin only: adds the 12 starter questions when the cycle has none. `added` is the number the database function says it
+ * added (0 when the cycle already had questions), or null when its answer is not a number (an older version that
+ * returned nothing or true): the page then counts from its own reads.
+ */
+export async function seedStarterQuestions(db: Db, cycleId: string): Promise<Result<{ added: number | null }>> {
   const me = await sessionRole(db);
   if (me.role !== 'admin') return { ok: false, message: ADMIN_ONLY };
   const r = await db.rpc('seed_starter_questions', { p_cycle_id: cycleId });
   if (r.error) return { ok: false, message: r.error.message.includes('rubric_missing') ? 'Set up the scoring rubric first.' : SAVE_FAILED };
-  return { ok: true, added: Number(r.data ?? 0) };
+  const n = typeof r.data === 'number' ? r.data : typeof r.data === 'string' && /^\d+$/.test(r.data) ? Number(r.data) : null;
+  return { ok: true, added: n };
 }

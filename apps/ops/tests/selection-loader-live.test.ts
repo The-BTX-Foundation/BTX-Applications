@@ -23,13 +23,15 @@ vi.mock('@/lib/selection-db', () => {
 });
 
 describe('loadSelectionView in live mode', () => {
-  it.each(['failed', 'error', 'stress', 'empty', 'meeting', 'board', 'failsave', 'loading', undefined])('ignores ?demo=%s', async (demo) => {
+  it.each(['failed', 'error', 'stress', 'empty', 'meeting', 'board', 'failsave', 'partial', 'loading', undefined])('ignores ?demo=%s', async (demo) => {
     const { loadSelectionView } = await import('@/lib/selection-view-loader');
     const r = await loadSelectionView({ demo, role: 'board' });
     expect(r.failed).toBe(false);
     if (r.failed) return;
     expect(r.loadFailed).toBe(false);
     expect(r.failFirst).toBe(false);
+    expect(r.emails).toBeUndefined();
+    expect(r.cycle?.releasedAt).toBeNull();
     expect(r.unscored.map((u) => u.name)).toEqual(['Live Person']);
     expect(r.rows).toEqual([]);
     expect(r.cycle?.total).toBe(1);

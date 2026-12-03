@@ -18,6 +18,12 @@ export type ApplicantRow = { id: string; full_name: string | null; terpmail: str
 export type AwardRow = { application_id: string; award_name: string; amount_cents: number | null; kind: string };
 export type LogRow = { kind: EmailKind; sent_at: string };
 export type ClaimRow = { kind: EmailKind; cycle_id: string | null; application_id: string | null; to_address: string };
+/**
+ * One email_log row as the decision resend reads it. `resend_id` holds Resend's id once the send is confirmed, or one of
+ * the markers in lib/email/send.ts (SENT_NO_ID, "retry:<when>", "unsure:<when>"), or null while the first try runs.
+ * `sent_at` is when the row was first claimed (just before the first try), and is never changed afterwards.
+ */
+export type ClaimLogRow = { id: string; kind: EmailKind; application_id: string; resend_id: string | null; sent_at: string };
 
 export interface EmailStore {
   cycle(cycleId: string): Promise<CycleRow | null>;
@@ -35,6 +41,13 @@ export interface EmailStore {
   /** Reserves the (kind, application) slot. False when it is already taken (never twice). Returns the claim id otherwise. */
   claim(row: ClaimRow): Promise<string | false>;
   setResendId(claimId: string, resendId: string | null): Promise<void>;
+  /** Every log row of these kinds for the cycle that names an application (paged, so a large cycle is read whole). */
+  claimRows(kinds: EmailKind[], cycleId: string): Promise<ClaimLogRow[]>;
+  /**
+   * Sets resend_id to `next` only where it still equals `prev` (null: still empty). True when this call changed exactly
+   * one row, so two runs can never both take over the same unconfirmed claim.
+   */
+  swapResendId(claimId: string, prev: string | null, next: string): Promise<boolean>;
   /** Gives the slot back when the send failed, so a later run can try again. */
   release(claimId: string): Promise<void>;
   /** Log rows of a kind for a cycle, newest first. */
@@ -117,6 +130,34 @@ export function supabaseStore(db: Db): EmailStore {
     async setResendId(claimId, resendId) {
       const { error } = await db.from('email_log').update({ resend_id: resendId }).eq('id', claimId);
       if (error) fail('email_log update', error);
+    },
+    // Paged by id (PostgREST stops at 1,000 rows); throws past 50,000 rows rather than return part of the log.
+    async claimRows(kinds, cycleId) {
+      const out: ClaimLogRow[] = [];
+      for (let from = 0; ; ) {
+        const { data, error } = await db
+          .from('email_log')
+          .select('id, kind, application_id, resend_id, sent_at')
+          .in('kind', kinds)
+          .eq('cycle_id', cycleId)
+          .not('application_id', 'is', null)
+          .order('id', { ascending: true })
+          .range(from, from + 999);
+        if (error) fail('email_log read', error);
+        const rows = (data as ClaimLogRow[]) ?? [];
+        if (rows.length === 0) return out;
+        out.push(...rows);
+        from += rows.length;
+        if (from > 50_000) fail('email_log read', { message: 'too many rows' });
+      }
+    },
+    // Compare-and-set on resend_id: the filter matches only while the row still holds `prev`.
+    async swapResendId(claimId, prev, next) {
+      let q = db.from('email_log').update({ resend_id: next }).eq('id', claimId);
+      q = prev === null ? q.is('resend_id', null) : q.eq('resend_id', prev);
+      const { data, error } = await q.select('id');
+      if (error) fail('email_log take over', error);
+      return ((data as { id: string }[]) ?? []).length === 1;
     },
     async release(claimId) {
       const { error } = await db.from('email_log').delete().eq('id', claimId);

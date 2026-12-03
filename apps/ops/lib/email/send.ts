@@ -9,6 +9,20 @@
 // "Never twice": before each send the function reserves a (kind, application) row in email_log. The table's unique
 // index makes that atomic, so two admins clicking at once, or a retry, cannot send the same email twice. If the send
 // fails the reservation is given back so a later run can try again.
+//
+// Decision emails ("you won" / "not picked") are stricter, because a student must never get the same decision twice:
+//   - One student's failure never stops the rest (every step per student is caught and logged without personal data).
+//   - Resend accepted the email but the log row could not be updated: it counts as SENT, never failed.
+//   - A failed send is given back (row deleted) only when Resend refused that very request (a 4xx other than 409) or
+//     email is not set up. Any other failure (no answer, 5xx, 409) may have gone out, so the row is kept and marked
+//     "unsure:<when>" instead.
+//   - Every try for one student and kind uses the same Resend Idempotency-Key (`<kind>-<application id>`), so Resend
+//     itself drops a repeat of a request it already took. Resend keeps a key for 24 hours, so an unconfirmed row is
+//     retried only while it is under 23 hours old (claimState below); after that it is reported as "couldn't confirm"
+//     and never sent again by the app.
+//   - Only the admin's "send the ones that didn't go" (retryStale) retries unconfirmed rows: a row with no Resend id
+//     older than 10 minutes (the run that claimed it died), or one marked unsure. It takes the row over first with a
+//     compare-and-set on resend_id ("retry:<when>"), so two runs never retry the same row.
 import {
   bookHtml,
   bookSubject,
@@ -31,6 +45,9 @@ import {
 import { roleInEmail, type StaffRole, isStaffRole } from '../role';
 import type { ApplicantRow, EmailKind, EmailStore } from './store';
 import { bookByDate, bookingClosedOn } from './booking-deadline';
+import { RETRY_MARK, SENT_NO_ID, UNSURE_MARK, decisionStates } from './decision-state';
+
+export { claimState, RETRY_WINDOW_MS, SENT_NO_ID, STALE_MS } from './decision-state';
 
 export const HELP_EMAIL = 'info@thebtxfoundation.org';
 const DEFAULT_PORTAL_URL = 'https://apply.thebtxfoundation.org';
@@ -53,6 +70,15 @@ export type BatchResult =
       /** Decision emails only: how many were "you won" and how many "not picked". */
       won?: number;
       notPicked?: number;
+      /** Decision emails only: the applications whose email did not go (failed now, or waiting for a retry). Ids, never names. */
+      failedIds?: string[];
+      /**
+       * Decision emails only: never sent again by the app because they can't be confirmed: an unconfirmed try over 23
+       * hours old, or a decision that changed after an email of the other kind was logged.
+       */
+      unsure?: number;
+      /** Decision emails only: another run is sending these right now (a claim under 10 minutes old, or one it just took). */
+      inProgress?: number;
     }
   | { ok: false; reason: 'not-admin' | 'no-cycle' | 'not-released' | 'no-interview-end' | 'no-service-key' }
   /** Booking has closed (invites only): `closedOn` is the Eastern day it closed ("Nov 13"). */
@@ -91,36 +117,107 @@ async function defaultStore(): Promise<EmailStore | null> {
 const wait = (ms: number) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 const firstName = (a: ApplicantRow) => (a.full_name ?? '').trim().split(/\s+/)[0] || 'there';
 
-type Plan = { applicant: ApplicantRow; kind: EmailKind; mail: Mail };
+/** The Resend Idempotency-Key: the same for every try of one kind to one application, so Resend drops a repeat. */
+export const emailKey = (kind: EmailKind, applicationId: string) => `${kind}-${applicationId}`;
 
-// Sends each planned email in turn: reserve, send, record the Resend id (or give the reservation back).
-async function run(cycleId: string, plans: Plan[], d: Required<Pick<Deps, 'send' | 'pauseMs'>> & { store: EmailStore; from: string | undefined }) {
+// True when Resend's answer proves it did not take this request (or nothing could be sent): safe to give the claim back.
+function definitelyNotSent(reason: string | undefined): boolean {
+  if (reason === 'not-configured' || reason === 'outbox') return true;
+  const m = /^resend-(\d{3})$/.exec(reason ?? '');
+  return Boolean(m && m[1].startsWith('4') && m[1] !== '409');
+}
+
+// Runs one bookkeeping write, up to three tries; a write that still fails is logged (no personal data). True when it saved.
+async function bookkeep(step: string, write: () => Promise<unknown>): Promise<boolean> {
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      await write();
+      return true;
+    } catch {
+      // tried again below
+    }
+  }
+  console.error('[email] log row not updated', { table: 'email_log', step });
+  return false;
+}
+
+/** One email to send. `retry`: take over this unconfirmed claim (resend_id still `prev`) instead of claiming a new row. */
+type Plan = { applicant: ApplicantRow; kind: EmailKind; mail: Mail; retry?: { claimId: string; prev: string | null } };
+
+type RunDeps = Required<Pick<Deps, 'send' | 'pauseMs'>> & { store: EmailStore; from: string | undefined; now: () => Date };
+
+// Sends one planned email: claim (or take over), send, record. Never throws.
+//   'busy'     the row was taken first by another run (the unique index, or a lost take-over): nothing sent here.
+//   'failed'   nothing confirmed sent; the claim is given back (Resend refused this request) or kept and marked unsure
+//              (`keepUnsure`: decision emails, whose failure may still have gone out).
+async function sendOne(cycleId: string, plan: Plan, d: RunDeps, keepUnsure: boolean): Promise<'sent' | 'busy' | 'failed' | 'not-configured'> {
+  const { applicant, kind, mail, retry } = plan;
+  let claim: string;
+  try {
+    if (retry) {
+      // Compare-and-set: only the run that changes resend_id from what it read may retry this row.
+      const took = await d.store.swapResendId(retry.claimId, retry.prev, `${RETRY_MARK}${d.now().toISOString()}`);
+      if (!took) return 'busy';
+      claim = retry.claimId;
+    } else {
+      const c = await d.store.claim({ kind, cycle_id: cycleId, application_id: applicant.id, to_address: applicant.terpmail });
+      if (!c) return 'busy';
+      claim = c;
+    }
+  } catch {
+    console.error('[email] claim failed', { table: 'email_log', kind });
+    return 'failed';
+  }
+  let result: SendResult;
+  try {
+    result = await d.send({ ...mail, idempotencyKey: emailKey(kind, applicant.id) }, d.from);
+  } catch {
+    // sendMail never throws; a stand-in that does is treated as "may have gone out".
+    result = { sent: false, reason: 'threw' };
+  }
+  if (result.sent) {
+    // Resend took it: SENT, whatever happens to the bookkeeping write below.
+    await bookkeep('sent', () => d.store.setResendId(claim, result.id || SENT_NO_ID));
+    return 'sent';
+  }
+  // A retry never gives its row back: an earlier try may have gone out, and only the kept row stops a later send.
+  if (!keepUnsure || (!retry && definitelyNotSent(result.reason))) {
+    // A claim that could not be given back blocks every later run for this student: the admin must see it as failed.
+    if (!(await bookkeep('give back', () => d.store.release(claim)))) return 'failed';
+  } else await bookkeep('unsure', () => d.store.setResendId(claim, `${UNSURE_MARK}${d.now().toISOString()}`));
+  return result.reason === 'not-configured' ? 'not-configured' : 'failed';
+}
+
+// Sends each planned email in turn (one student's failure never stops the rest), pausing between real sends.
+async function run(cycleId: string, plans: Plan[], d: RunDeps, keepUnsure = false) {
   let sent = 0;
-  let skipped = 0;
+  let busy = 0;
   let failed = 0;
   let notConfigured = false;
   let won = 0;
   let notPicked = 0;
-  for (const { applicant, kind, mail } of plans) {
-    const claim = await d.store.claim({ kind, cycle_id: cycleId, application_id: applicant.id, to_address: applicant.terpmail });
-    if (!claim) {
-      skipped += 1;
+  const failedIds: string[] = [];
+  for (const plan of plans) {
+    const r = await sendOne(cycleId, plan, d, keepUnsure);
+    if (r === 'busy') {
+      busy += 1;
       continue;
     }
-    const result = await d.send({ ...mail, idempotencyKey: `${kind}-${applicant.id}` }, d.from);
-    if (result.sent) {
-      await d.store.setResendId(claim, result.id ?? null);
+    if (r === 'sent') {
       sent += 1;
-      if (kind === 'won') won += 1;
-      if (kind === 'not-picked') notPicked += 1;
-      await wait(d.pauseMs);
+      if (plan.kind === 'won') won += 1;
+      if (plan.kind === 'not-picked') notPicked += 1;
+    } else if (r === 'not-configured') {
+      // Nothing reached Resend: no pause needed.
+      notConfigured = true;
+      continue;
     } else {
-      await d.store.release(claim);
-      if (result.reason === 'not-configured') notConfigured = true;
-      else failed += 1;
+      failed += 1;
+      failedIds.push(plan.applicant.id);
     }
+    await wait(d.pauseMs);
   }
-  return { sent, skipped, failed, notConfigured, won, notPicked };
+  return { sent, busy, failed, notConfigured, won, notPicked, failedIds };
 }
 
 async function setup(d: Deps) {
@@ -170,33 +267,64 @@ export async function sendBookingInvites(cycleId: string, deps: Deps = {}): Prom
     return { applicant: a, kind: 'book', mail: { to: a.terpmail, subject: bookSubject(input), html: bookHtml(input), text: bookText(input) } };
   });
   const r = await run(cycleId, plans, s);
-  return { ok: true, kind: 'book', sent: r.sent, skipped: pool.length - todo.length + r.skipped, failed: r.failed, notConfigured: r.notConfigured, at: s.now().toISOString() };
+  return { ok: true, kind: 'book', sent: r.sent, skipped: pool.length - todo.length + r.busy, failed: r.failed, notConfigured: r.notConfigured, at: s.now().toISOString() };
 }
 
 // "You won" to award winners and "not picked" to every other submitted applicant, once decisions are released.
-export async function sendDecisionEmails(cycleId: string, deps: Deps = {}): Promise<BatchResult> {
+// `retryStale` (the admin's "send the ones that didn't go" only): also retry unconfirmed rows that are safe to retry
+// (claimState 'retry'), each with its first try's Idempotency-Key. Without it those are counted as failed and left alone.
+export async function sendDecisionEmails(cycleId: string, deps: Deps = {}, opts: { retryStale?: boolean } = {}): Promise<BatchResult> {
   const s = await setup(deps);
   if (!s.ok) return { ok: false, reason: s.error };
   const cycle = await s.store.cycle(cycleId);
   if (!cycle) return { ok: false, reason: 'no-cycle' };
   if (!cycle.decisions_released_at || new Date(cycle.decisions_released_at) > s.now()) return { ok: false, reason: 'not-released' };
-  const [applicants, awards, wonLogged, notLogged] = await Promise.all([
-    s.store.submittedApplicants(cycleId),
-    s.store.awards(cycleId),
-    s.store.loggedApplicationIds('won', cycleId),
-    s.store.loggedApplicationIds('not-picked', cycleId),
-  ]);
+  const [applicants, awards, logRows] = await Promise.all([s.store.submittedApplicants(cycleId), s.store.awards(cycleId), s.store.claimRows(['won', 'not-picked'], cycleId)]);
   const awardByApp = new Map(awards.map((a) => [a.application_id, a]));
+  const states = decisionStates(
+    applicants.map((a) => a.id),
+    new Set(awardByApp.keys()),
+    logRows,
+    s.now(),
+  );
   const plans: Plan[] = [];
   let left = 0;
-  for (const a of applicants) {
+  let unsure = 0;
+  let inProgress = 0;
+  const waiting: string[] = [];
+  for (const [i, a] of applicants.entries()) {
+    const st = states[i];
     const w = awardByApp.get(a.id);
-    const code = a.applicant_code ?? '';
-    if (w) {
-      if (wonLogged.has(a.id)) {
-        left += 1;
+    const kind = st.kind;
+    let retry: Plan['retry'];
+    if (st.state === 'sent') {
+      left += 1;
+      continue;
+    }
+    if (st.state === 'busy') {
+      // Another run is on it right now.
+      inProgress += 1;
+      continue;
+    }
+    if (st.state === 'kind-changed') {
+      // The other decision may already have gone out: never send a contradictory second email.
+      console.error('[email] decision kind changed after send', { table: 'email_log', kind });
+      unsure += 1;
+      continue;
+    }
+    if (st.state === 'unsure') {
+      unsure += 1;
+      continue;
+    }
+    if (st.state === 'retry') {
+      if (!opts.retryStale) {
+        waiting.push(a.id);
         continue;
       }
+      retry = { claimId: st.row!.id, prev: st.row!.resend_id };
+    }
+    const code = a.applicant_code ?? '';
+    if (w) {
       const award = w.kind === 'main' ? (cycle.award_name ?? w.award_name) : w.award_name;
       const input = {
         firstName: firstName(a),
@@ -209,18 +337,27 @@ export async function sendDecisionEmails(cycleId: string, deps: Deps = {}): Prom
         amount: formatMoney(w.amount_cents ?? cycle.award_amount_cents),
         photoDue: emailDay(cycle.photo_due),
       };
-      plans.push({ applicant: a, kind: 'won', mail: { to: a.terpmail, subject: wonSubject(input), html: wonHtml(input), text: wonText(input) } });
+      plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: wonSubject(input), html: wonHtml(input), text: wonText(input) } });
     } else {
-      if (notLogged.has(a.id)) {
-        left += 1;
-        continue;
-      }
       const input = { firstName: firstName(a), to: a.terpmail, code, term: cycle.term, award: cycle.award_name ?? 'scholarship', origin: s.origin, helpEmail: HELP_EMAIL };
-      plans.push({ applicant: a, kind: 'not-picked', mail: { to: a.terpmail, subject: notPickedSubject(input), html: notPickedHtml(input), text: notPickedText(input) } });
+      plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: notPickedSubject(input), html: notPickedHtml(input), text: notPickedText(input) } });
     }
   }
-  const r = await run(cycleId, plans, s);
-  return { ok: true, kind: 'decisions', sent: r.sent, skipped: left + r.skipped, failed: r.failed, notConfigured: r.notConfigured, at: s.now().toISOString(), won: r.won, notPicked: r.notPicked };
+  const r = await run(cycleId, plans, s, true);
+  return {
+    ok: true,
+    kind: 'decisions',
+    sent: r.sent,
+    skipped: left,
+    failed: r.failed + waiting.length,
+    notConfigured: r.notConfigured,
+    at: s.now().toISOString(),
+    won: r.won,
+    notPicked: r.notPicked,
+    failedIds: [...r.failedIds, ...waiting],
+    unsure,
+    inProgress: inProgress + r.busy,
+  };
 }
 
 // The staff invite. Staff accounts are created elsewhere; this only emails the person.

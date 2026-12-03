@@ -417,8 +417,8 @@ export function dropOver(over: AwardOver, id: string): AwardOver {
 }
 
 /** A short fingerprint of what the server says (new server data replaces the local changes). */
-export function viewSig(v: Pick<SelectionView, 'awards' | 'rows' | 'cycle' | 'loadFailed'>): string {
-  return JSON.stringify([v.loadFailed, v.cycle?.releasedAt ?? null, v.awards.map((a) => [a.id, a.letterDone]), v.rows.length]);
+export function viewSig(v: Pick<SelectionView, 'awards' | 'rows' | 'cycle' | 'loadFailed' | 'emails'>): string {
+  return JSON.stringify([v.loadFailed, v.cycle?.releasedAt ?? null, v.awards.map((a) => [a.id, a.letterDone]), v.rows.length, v.emails ?? null]);
 }
 
 /** Mock clock: the demo's moment plus three minutes per action. */

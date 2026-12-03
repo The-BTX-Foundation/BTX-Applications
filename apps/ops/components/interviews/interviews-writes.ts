@@ -104,8 +104,9 @@ export type Gate = ReturnType<typeof createGate>;
 /** What "Make Teams links" would do (changes nothing). */
 export const previewLinksLive = (): Promise<Answer<TeamsPreview>> => settle(previewTeamsLinksAction(), LIMIT_MS);
 
-/** "Make Teams links": Teams meetings from meetings@ and the emails, by the existing action. */
-export const makeLinksLive = () => settle(makeTeamsLinksAction(), LONG_MS);
+/** "Make Teams links": Teams meetings from meetings@ and the emails. `fingerprint` is the confirmed preview's: the server
+ * does nothing when its fresh plan differs. */
+export const makeLinksLive = (fingerprint: string) => settle(makeTeamsLinksAction(fingerprint), LONG_MS);
 
 /** Saves one interview's Teams link (the existing action emails the student and both interviewers). */
 export const saveLinkLive = (slotId: string, url: string) => settle(saveVideoLinks([{ slotId, url }]), MAIL_MS);
@@ -131,8 +132,9 @@ export const remindStudentsLive = (cycleId: string, ids: string[] | null) => set
 /** What a rebalance would move (changes nothing). */
 export const previewRebalanceLive = (cycleId: string): Promise<Answer<RebalancePreview>> => settle(previewRebalanceAction(cycleId), LIMIT_MS);
 
-/** Moves the interviews the preview listed (the existing action emails the people affected). */
-export const rebalanceLive = (cycleId: string) => settle(rebalanceAction(cycleId), MAIL_MS);
+/** Moves the interviews the preview listed (the action emails the people affected). `fingerprint` is the confirmed
+ * preview's: the server moves nothing when its fresh plan differs. */
+export const rebalanceLive = (cycleId: string, fingerprint: string) => settle(rebalanceAction(cycleId, fingerprint), MAIL_MS);
 
 /** What re-running pairing would do (changes nothing). */
 export const previewPairingLive = (): Promise<Answer<PairingPreview>> => settle(previewPairing(), LIMIT_MS);

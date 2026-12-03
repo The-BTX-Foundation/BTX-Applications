@@ -42,15 +42,15 @@ export function confirmOpener(which: 'main' | 'extra' | 'release'): string {
   return which === 'main' ? 'recordMain' : which === 'extra' ? 'recordX' : 'release';
 }
 
-/** Shown beside the emails line when the emails "failed" after the release: some may have gone out. */
-export const PARTIAL_EMAILS = "Decisions are released. We could not confirm that every email went out: some may have. Don't release again.";
-
 /** Shown when a release never answered but the re-read shows decisions are out. */
 export const UNCONFIRMED_EMAILS = "Couldn't confirm the emails went out. Reload the page to see the current state. Don't release again.";
 
-/** The lines under "Released ...": the emails line (from lib/release-copy.ts) and, where needed, a plain warning. */
+/**
+ * The lines under "Released ...": the emails line (from lib/release-copy.ts, built from the sender's real counts), or a
+ * plain warning when the release never answered.
+ */
 export function releasedLines(i: { emailLine: string | null; emails: EmailOutcome | null; rel: RelState }): string[] {
-  if (i.emails && i.emailLine) return i.emails.state === 'failed' ? [i.emailLine, PARTIAL_EMAILS] : [i.emailLine];
+  if (i.emails && i.emailLine) return [i.emailLine];
   if (i.rel === 'was-released') return [UNCONFIRMED_EMAILS];
   return ['Each student sees the result in the Portal.'];
 }

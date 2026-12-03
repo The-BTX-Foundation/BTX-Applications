@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 const st = vi.hoisted(() => ({ invite: { ok: false, reason: 'booking-closed', closedOn: 'Nov 13' } as unknown }));
 vi.mock('@btx/data', () => ({ hasSupabaseEnv: () => true }));
 vi.mock('@/lib/supabase-server', () => ({ sessionClient: async () => ({}) }));
+vi.mock('@/lib/pairing-db', async (orig) => ({ ...(await orig<typeof import('@/lib/pairing-db')>()), currentCycle: vi.fn(async () => ({ id: 'c1', interviewStart: null, interviewEnd: null })) }));
 vi.mock('@/lib/interview-flow-db', () => ({
   addTime: vi.fn(), openProposedTimes: vi.fn(async () => ({ ok: true })), rebalanceInterviews: vi.fn(), rebuildProposedTimes: vi.fn(), removeTime: vi.fn(),
 }));

@@ -56,6 +56,7 @@ import {
 } from '@/lib/questions-flow';
 import { emptyLine, gkOf, newsOf, ptsWidth, qnNumbers, qnTotal, ticketOf } from '@/lib/questions-map';
 import { writeQueue } from '@/lib/questions-queue';
+import { newId as newUuid } from '@/lib/tasks-ids';
 import { claimNotSaved, clearNotSaved, dropListedNotSaved, dropNotSaved, keepNotSaved, nextTmpId, notSavedServerSnapshot, notSavedSnapshot, patchNotSaved, subscribeNotSaved } from '@/lib/questions-store';
 import type { QnGroup, QnNext, QnView } from '@/lib/questions-view';
 import { liveWriter, mockWriter, type QnWriter } from '@/lib/questions-writes';
@@ -445,12 +446,14 @@ export function QuestionsBoard({ view, live }: Props) {
     addRef.current = '';
     setAdding(keepOpen ? gk : (a) => (a === gk ? null : a));
     flashRow(tmp);
-    const keep = (message: string) => keepNotSaved(me, { key: `a:${tmp}`, kind: 'add', cycleId, gk, words, knownIds, message });
+    // The row's id, made here: a retry of this same add (from "Not saved") sends it again, so it never saves twice.
+    const newId = newUuid();
+    const keep = (message: string) => keepNotSaved(me, { key: `a:${tmp}`, kind: 'add', cycleId, gk, words, knownIds, newId, message });
     let realId = tmp;
     enqueue({
       apply: (gs) => applyAdd(gs, gk, realId, words),
       write: async (w) => {
-        const o = await w.add(cycleId, gk, words);
+        const o = await w.add(cycleId, gk, words, newId);
         if (o.ok && o.id) realId = o.id;
         return o;
       },

@@ -21,6 +21,9 @@ export function hasSupabaseEnv(): boolean {
 
 // The shared browser client, created on first use. Throws if the env vars are missing, so callers check
 // hasSupabaseEnv() (or use the adapter functions, which fall back to a mock) first.
+// detectSessionInUrl is off: both apps sign in with a 6-digit code (verifyOtp) and finish email links in their server
+// /auth/callback route, so nothing needs the browser to read a session from the address. Left on, a stray ?code= on any
+// page was exchanged in the browser, failed, and deleted the stored sign-in verifier the student's real code needs.
 export function getBrowserClient(): BtxClient {
   if (cached) return cached;
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -28,6 +31,6 @@ export function getBrowserClient(): BtxClient {
   if (!url || !key) {
     throw new Error('NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY must be set to use Supabase.');
   }
-  cached = createBrowserClient<Database>(url, key);
+  cached = createBrowserClient<Database>(url, key, { auth: { detectSessionInUrl: false } });
   return cached;
 }

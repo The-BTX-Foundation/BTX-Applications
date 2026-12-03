@@ -11,6 +11,36 @@ import { chunked, mapAwards, mapCrit, mapCycle, mapMeeting, mapRanking, type Row
 import type { SelectionView, SlCaps } from './selection-view';
 import { easternDay } from './refresh-time';
 import { pickMeeting } from './selection-state';
+import { decisionCounts, decisionStates } from './email/decision-state';
+import type { ClaimLogRow } from './email/store';
+import type { EmailOutcome } from './release-copy';
+
+/**
+ * The decision emails as the page shows them (admins, after release): each submitted applicant's email from the cycle's
+ * won / not-picked rows in email_log, by the sender's own rules (lib/email/decision-state.ts). email_log is readable by
+ * admins only (row-level security). A failed read is `unchecked`, never zero; `emailOn` false (no email service on this
+ * server) is `not-configured`.
+ */
+export async function loadDecisionEmails(r: SlReader, i: { cycleId: string; applicationIds: string[]; winners: Set<string>; now: Date; emailOn: boolean }): Promise<EmailOutcome> {
+  if (!i.emailOn) return { state: 'not-configured' };
+  let rows: ClaimLogRow[];
+  try {
+    const raw = await r.all('email_log', 'id, kind, application_id, resend_id, sent_at', {
+      eq: { cycle_id: i.cycleId },
+      in: { kind: ['won', 'not-picked'] },
+      order: [['id', true]],
+    });
+    rows = raw
+      .filter((x) => x.application_id != null)
+      .map((x) => ({ id: String(x.id), kind: x.kind as ClaimLogRow['kind'], application_id: String(x.application_id), resend_id: x.resend_id == null ? null : String(x.resend_id), sent_at: String(x.sent_at) }));
+  } catch (e) {
+    const code = e && typeof e === 'object' && typeof (e as { code?: unknown }).code === 'string' ? (e as { code: string }).code : 'unknown';
+    console.error('[selection] read failed', { table: 'email_log', code });
+    return { state: 'unchecked' };
+  }
+  const c = decisionCounts(decisionStates(i.applicationIds, i.winners, rows, i.now));
+  return { state: 'sent', sent: c.sent, skipped: 0, failed: c.failedIds.length, failedIds: c.failedIds, unsure: c.unsure, inProgress: c.inProgress };
+}
 
 /** One read's filters. `order` lists the sort columns; the last one must be unique for a paged read. */
 export type SlReadOpts = { eq?: Record<string, unknown>; in?: Record<string, unknown[]>; order?: [string, boolean][]; limit?: number };
@@ -53,7 +83,7 @@ async function byIds(r: SlReader, table: string, select: string, col: string, id
 }
 
 /** Loads the live page as a person with `role`. `now` is the server's clock. */
-export async function loadLiveSelection(r: SlReader, role: string, now: Date = new Date()): Promise<SelectionView> {
+export async function loadLiveSelection(r: SlReader, role: string, now: Date = new Date(), opts: { emailOn?: boolean } = {}): Promise<SelectionView> {
   const nowIso = now.toISOString();
   const base: SelectionView = {
     failed: false,
@@ -132,6 +162,17 @@ export async function loadLiveSelection(r: SlReader, role: string, now: Date = n
     ]);
     const crit = mapCrit(rubric);
     const ranking = mapRanking({ apps, summary, scores, staff, notes, crit });
+    // Admins only, once released: where each decision email stands (its own read; a failure marks only this piece).
+    const emails =
+      role === 'admin' && cycle.decisions_released_at
+        ? await loadDecisionEmails(r, {
+            cycleId,
+            applicationIds: appIds,
+            winners: new Set(awards.map((a) => a.application_id).filter((x) => x != null).map(String)),
+            now,
+            emailOn: opts.emailOn ?? true,
+          })
+        : undefined;
     return {
       ...base,
       cycle: mapCycle(cycle, apps.length),
@@ -141,6 +182,7 @@ export async function loadLiveSelection(r: SlReader, role: string, now: Date = n
       unscored: ranking.unscored,
       awards: mapAwards(awards, apps),
       caps: capsFor(role),
+      ...(emails ? { emails } : {}),
     };
   } catch (e) {
     const f = e instanceof ReadFailed ? e : new ReadFailed('unknown', 'unknown');

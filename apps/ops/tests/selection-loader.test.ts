@@ -22,4 +22,15 @@ describe('loadSelectionView in mock mode', () => {
     expect(fail.failFirst).toBe(true);
     expect(empty.cycle?.total).toBe(0);
   });
+
+  it('?demo=partial: released, with 3 decision emails that did not go', async () => {
+    const v = await loadSelectionView({ demo: 'partial', role: 'admin' });
+    if (v.failed) throw new Error('unexpected');
+    expect(v.cycle?.releasedAt).not.toBeNull();
+    expect(v.awards.some((a) => a.kind === 'main')).toBe(true);
+    expect(v.emails).toMatchObject({ state: 'sent', failed: 3 });
+    const today = await loadSelectionView({ role: 'admin' });
+    if (today.failed) throw new Error('unexpected');
+    expect(today.emails).toBeUndefined();
+  });
 });

@@ -21,7 +21,8 @@ export const GROUPS: NavGroup[] = [
     label: 'Scholarships',
     icon: 'scholarships',
     items: [
-      { id: 'cycle', label: 'Fall 2026 cycle', href: '/scholarships/cycle' },
+      // The shell shows the current cycle's own name here (cycleLabel); 'Cycle' is the fallback.
+      { id: 'cycle', label: 'Cycle', href: '/scholarships/cycle' },
       { id: 'applicants', label: 'Applicants', href: '/scholarships/applicants' },
       { id: 'interviews', label: 'Interviews', href: '/scholarships/interviews' },
       { id: 'scoring', label: 'Scoring', href: '/scholarships/scoring' },
@@ -71,4 +72,16 @@ export const ALL_ROUTES: NavLeaf[] = [...TOP, ...GROUPS.flatMap((g) => g.items),
 export function routeFor(pathname: string): NavLeaf | undefined {
   const clean = pathname.replace(/\/+$/, '') || '/';
   return ALL_ROUTES.find((r) => (r.href === '/' ? clean === '/' : clean === r.href || clean.startsWith(`${r.href}/`)));
+}
+
+/** The sidebar label for the Cycle entry: "Spring 2027 cycle" from the current cycle's name, or plain "Cycle" without one. */
+export function cycleLabel(term: string | null | undefined): string {
+  const t = typeof term === 'string' ? term.trim() : '';
+  return t ? `${t} cycle` : 'Cycle';
+}
+
+/** The folding areas with the Cycle entry named after the current cycle (cycleLabel). */
+export function groupsWithCycle(term: string | null | undefined): NavGroup[] {
+  const label = cycleLabel(term);
+  return GROUPS.map((g) => (g.items.some((i) => i.id === 'cycle') ? { ...g, items: g.items.map((i) => (i.id === 'cycle' ? { ...i, label } : i)) } : g));
 }

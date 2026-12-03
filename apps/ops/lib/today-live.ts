@@ -89,11 +89,12 @@ export async function loadLiveTodayView(): Promise<TodayResultV2> {
       .filter((t) => mineIds.has(String(t.id)) && (t.status === 'open' || t.status === 'in_progress' || t.status === 'done'))
       .map((t) => ({ id: String(t.id), title: String(t.title), status: String(t.status), due_on: (t.due_on as string | null) ?? null }));
 
-    // "Give your interview availability": a failed read (null) adds nothing, as in the old loader.
-    const sent = cycle ? await readRows('board_interview_prefs', 'availability_sent_at', { eq: { cycle_id: String(cycle.id), user_id: who.id } }).catch(() => null) : null;
-    const request = cycle && sent
+    // "Give your interview availability": a failed read (null) adds nothing, as in the old loader. Published cycles only
+    // (the Availability page's own picker), so Today never links to a page that says the dates aren't set.
+    const sent = published ? await readRows('board_interview_prefs', 'availability_sent_at', { eq: { cycle_id: String(published.id), user_id: who.id } }).catch(() => null) : null;
+    const request = published && sent
       ? mapAvailabilityRequest({
-          cycle: { id: String(cycle.id), closesAt: (cycle.closes_at as string | null) ?? null, interviewStart: (cycle.interview_start as string | null) ?? null, interviewEnd: (cycle.interview_end as string | null) ?? null },
+          cycle: { id: String(published.id), closesAt: (published.closes_at as string | null) ?? null, interviewStart: (published.interview_start as string | null) ?? null, interviewEnd: (published.interview_end as string | null) ?? null },
           sentAt: sent[0] ? ((sent[0].availability_sent_at as string | null) ?? null) : null,
           today,
         })

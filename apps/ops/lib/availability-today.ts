@@ -10,6 +10,18 @@ export const AVAILABILITY_HREF = '/scholarships/interviews/availability';
 
 export type AvailabilityCycle = { id: string; closesAt: string | null; interviewStart: string | null; interviewEnd: string | null };
 
+/**
+ * The cycle the availability request is for: the newest published one, the same pick as the Availability page
+ * (lib/availability-live.ts). A draft or archived cycle never counts, so with no published cycle there is no request
+ * (instead of a link to a page that says the dates aren't set). `cycles` may come in any order.
+ */
+export function requestCycle<T extends Record<string, unknown>>(cycles: T[]): T | null {
+  const published = cycles.filter((c) => c.status === 'published');
+  // Newest first by created_at, then id (the page's tie break).
+  published.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')) || String(b.id).localeCompare(String(a.id)));
+  return published[0] ?? null;
+}
+
 /** The Today row, or null when nothing is due (sent already, interviews over, or no interview dates yet). */
 export function availabilityRow(a: { cycle: AvailabilityCycle | null; sentAt: string | null; today: string }): { row: TaskRow; due: string | null } | null {
   const c = a.cycle;

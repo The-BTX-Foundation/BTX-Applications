@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { canShowRelease } from '@/lib/release';
-import { emailLine, emailOutcome, releaseBody, releaseCounts, releaseTitle, releasedWhen } from '@/lib/release-copy';
+import { emailLine, emailOutcome, releaseBody, releaseCounts, releaseTitle, releasedWhen, resendLabel, resendTitle, unsentCount } from '@/lib/release-copy';
 import type { BatchResult } from '@/lib/email/send';
 
 describe('canShowRelease', () => {
@@ -52,10 +52,41 @@ describe('emails after release', () => {
     expect(emailLine(emailOutcome(ok({ notConfigured: true })))).toBe("Email isn't set up here, so no emails went out.");
     expect(emailLine(emailOutcome({ ok: false, reason: 'no-service-key' }))).toBe("Email isn't set up here, so no emails went out.");
   });
-  it('counts sent, skipped and failed', () => {
-    expect(emailLine(emailOutcome(ok({ sent: 18 })))).toBe('18 emails sent.');
-    expect(emailLine(emailOutcome(ok({ sent: 1 })))).toBe('1 email sent.');
-    expect(emailLine(emailOutcome(ok({ sent: 15, skipped: 2, failed: 1 })))).toBe('15 emails sent, 2 skipped, 1 failed.');
+  it('says all sent, counting emails sent in an earlier run as sent', () => {
+    expect(emailLine(emailOutcome(ok({ sent: 18 })))).toBe('All 18 emails sent.');
+    expect(emailLine(emailOutcome(ok({ sent: 3, skipped: 15 })))).toBe('All 18 emails sent.');
+    expect(emailLine(emailOutcome(ok({ sent: 1 })))).toBe('The email was sent.');
+    expect(emailLine(emailOutcome(ok({})))).toBe('No emails to send.');
+  });
+  it('says N of M sent and K didn\'t, from the real counts', () => {
+    const o = emailOutcome(ok({ sent: 15, skipped: 2, failed: 3, failedIds: ['a', 'b', 'c'] }));
+    expect(o).toEqual({ state: 'sent', sent: 15, skipped: 2, failed: 3, failedIds: ['a', 'b', 'c'], unsure: 0, inProgress: 0 });
+    expect(emailLine(o)).toBe("17 of 20 emails sent. 3 didn't.");
+    expect(unsentCount(o)).toBe(3);
+    expect(emailLine(emailOutcome(ok({ sent: 15, failed: 1, failedIds: ['a'], unsure: 2 })))).toBe("15 of 18 emails sent. 1 didn't. 2 couldn't be confirmed.");
+    expect(emailLine(emailOutcome(ok({ sent: 16, unsure: 2 })))).toBe("16 of 18 emails sent. 2 couldn't be confirmed.");
+  });
+  it('says none sent when nothing went out', () => {
+    expect(emailLine(emailOutcome(ok({ failed: 18, failedIds: Array.from({ length: 18 }, (_, i) => `a${i}`) })))).toBe('None of the 18 emails sent.');
+    expect(emailLine(emailOutcome(ok({ failed: 1, failedIds: ['a'] })))).toBe("The email didn't send.");
+    expect(unsentCount({ state: 'failed' })).toBe(0);
+    expect(unsentCount(null)).toBe(0);
+  });
+  it('names emails still sending, and offers no send while only those remain', () => {
+    const o = emailOutcome(ok({ sent: 18, inProgress: 3 }));
+    expect(emailLine(o)).toBe('18 of 21 emails sent. 3 are still sending.');
+    expect(unsentCount(o)).toBe(0);
+    expect(emailLine(emailOutcome(ok({ sent: 15, failed: 2, failedIds: ['a', 'b'], inProgress: 1 })))).toBe("15 of 18 emails sent. 2 didn't. 1 is still sending.");
+    expect(emailLine(emailOutcome(ok({ inProgress: 2 })))).toBe('0 of 2 emails sent. 2 are still sending.');
+  });
+  it('says plainly when the emails could not be checked (never zero)', () => {
+    expect(emailLine({ state: 'unchecked' })).toBe("Couldn't check the emails. Reload the page to check.");
+    expect(unsentCount({ state: 'unchecked' })).toBe(0);
+  });
+  it('words the resend button and its confirm', () => {
+    expect(resendLabel(3)).toBe("Send the 3 that didn't go");
+    expect(resendTitle(3)).toBe('Send 3 decision emails?');
+    expect(resendTitle(1)).toBe('Send 1 decision email?');
   });
   it('does not claim emails went out when the send was refused', () => {
     expect(emailLine(emailOutcome({ ok: false, reason: 'not-released' }))).toBe("Decisions are out, but the emails didn't send.");

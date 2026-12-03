@@ -7,6 +7,9 @@
 // once per page visit: a guard refuses a second call while one is running and after one has run (whatever the answer),
 // and nothing here ever retries. A release that never answers or fails is "unknown": the board re-reads the page and says
 // what already happened. No message returned here carries a name or an email.
+//
+// "Send the K that didn't go" (runResend) is safe to repeat (the server sends only to students with no confirmed email,
+// never twice), so it may run again after it settles, but never two at a time; it is never retried by itself.
 import type { EmailOutcome } from '@/lib/release-copy';
 import { withTimeout, type Settled } from '@/lib/selection-map';
 
@@ -83,4 +86,19 @@ export async function runRelease(actions: SlActions, cycleId: string, guard: Gua
   if (r.kind !== 'answer') return { kind: 'unknown' };
   if (!r.value.ok) return { kind: 'refused', message: r.value.message };
   return { kind: 'released', releasedAt: r.value.releasedAt, already: r.value.already, emails: r.value.emails };
+}
+
+/** What resendDecisionEmails answers (lib/release-resend.ts ResendAnswer). */
+type ResendAnswer = { ok: true; emails: EmailOutcome } | { ok: false; message: string };
+
+/** How a resend ended. `unknown`: no answer in time or a thrown call (some emails may have gone out). */
+export type ResendOutcome = { kind: 'sent'; emails: EmailOutcome } | { kind: 'refused'; message: string } | { kind: 'unknown' } | { kind: 'busy' };
+
+/** Sends the decision emails that didn't go: one call at a time per guard, never retried here. */
+export async function runResend(resend: (cycleId: string) => Promise<ResendAnswer>, cycleId: string, guard: Guard, ms = SL_RELEASE_MS): Promise<ResendOutcome> {
+  const r = await guarded(guard, false, () => withTimeout(resend(cycleId), ms));
+  if (r == null) return { kind: 'busy' };
+  if (r.kind !== 'answer') return { kind: 'unknown' };
+  if (!r.value.ok) return { kind: 'refused', message: r.value.message };
+  return { kind: 'sent', emails: r.value.emails };
 }
