@@ -10,6 +10,7 @@ import { sessionClient } from '../supabase-server';
 import { planPairing, runPairing, setVideoLinks, swapInterviewer, type Db } from '../pairing-db';
 import { addTime, openProposedTimes, rebalanceInterviews, rebuildProposedTimes, removeTime } from '../interview-flow-db';
 import { sendBookingInvites } from '../email/send';
+import { remindLine, remindUnbooked } from '../email/remind-students';
 import { sendAvailabilityReminders, sendRebalanceEmails, sendVideoLinkEmails, type InterviewMailResult } from '../email/interviews';
 import { previewRebalance } from '../interviews';
 import { affected, joinNames, namesLine, remindMessage, whenLine, type MoveView } from '../interview-times';
@@ -194,6 +195,8 @@ export async function sendTimes(cycleId: string): Promise<SendTimesResult> {
     const r = await sendBookingInvites(cycleId);
     const open = 'The times are open in the Portal.';
     if (!r.ok) {
+      // The times were opened above, so say so alongside the refusal.
+      if (r.reason === 'booking-closed') return { ok: false, message: `Booking closed on ${r.closedOn}. No emails went out. ${open}`, emailed: 0, notConfigured: false };
       if (r.reason === 'no-service-key') return { ok: true, message: `Email isn't set up here, so no emails went out. ${open}`, emailed: 0, notConfigured: true };
       if (r.reason === 'no-interview-end') return { ok: true, message: `${open} No emails went out: set the interview dates on the cycle first.`, emailed: 0, notConfigured: false };
       return { ok: true, message: `${open} No emails went out.`, emailed: 0, notConfigured: false };
@@ -214,6 +217,19 @@ export async function remindBoard(cycleId: string): Promise<Msg> {
     return remindMessage(await sendAvailabilityReminders(cycleId));
   } catch {
     return { ok: false, message: "That didn't send. Try again." };
+  }
+}
+
+// Admin only. "Remind" on a student who has not booked, or "Remind all": the "Schedule your interview" email again, with
+// the Portal link to book (lib/email/remind-students.ts). At most once a day per student; `ids` null means everyone who
+// has not booked. Mock mode changes nothing (the page plays it locally).
+export async function remindStudentsAction(cycleId: string, ids: string[] | null): Promise<Msg> {
+  if (!hasSupabaseEnv()) return { ok: true, message: 'Reminded the students.' };
+  try {
+    const list = Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string').slice(0, 500) : null;
+    return remindLine(await remindUnbooked(cycleId, list));
+  } catch {
+    return { ok: false, message: "That didn't send. Some emails may already have gone out." };
   }
 }
 
