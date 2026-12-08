@@ -196,6 +196,19 @@ describe('sendDecisionEmails', () => {
     expect(rows.map((x) => x.kind).sort()).toEqual(['not-picked', 'not-picked', 'won', 'won']);
   });
 
+  it('gives the no-interview decline to an applicant without an active booking, and keeps the interview wording for one with a booking', async () => {
+    const { store } = fakeStore({ applicants, awards, booked: ['n1'], cycle: released });
+    const send = okSend();
+    await sendDecisionEmails('c1', deps(store, send));
+    const by = Object.fromEntries(send.mock.calls.map((c) => [c[0].to.split('@')[0], c[0]]));
+    expect(by.n1.text).toContain('for your interview');
+    expect(by.n1.html).toContain('interviewers');
+    expect(by.n2.text).not.toMatch(/interview/i);
+    expect(by.n2.html).not.toMatch(/interview/i);
+    expect(by.n2.text).toContain('Thank you for applying.');
+    expect(by.w1.html).toContain('Congratulations, Ebony.');
+  });
+
   it('handles several extra awards with their own names and amounts', async () => {
     const two: AwardRow[] = [
       { application_id: 'w1', award_name: 'Legacy', amount_cents: 200000, kind: 'main' },

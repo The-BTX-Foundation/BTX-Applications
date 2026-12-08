@@ -144,7 +144,8 @@ export function wonText(i: WonEmailInput): string {
 
 // ---- Decision: not picked (never mentions other awards) --------------------------------------------------------
 
-export type NotPickedEmailInput = JourneyEmailBase;
+// `interviewed` (default true) is false for an applicant who never held an interview: her version has no interview wording.
+export type NotPickedEmailInput = JourneyEmailBase & { interviewed?: boolean };
 
 export const notPickedSubject = (i: Pick<NotPickedEmailInput, 'award'>) => `Your ${i.award} application`;
 const statusUrl = (i: JourneyEmailBase) => `${i.origin}/status`;
@@ -155,21 +156,24 @@ export function notPickedHtml(i: NotPickedEmailInput): string {
     preheader: `An update on your ${i.term} ${i.award} application.`,
     heading: `Thank you, ${i.firstName}.`,
     body:
-      p(`The board picked another applicant for the ${esc(i.term)} ${esc(i.award)}. Thank you for applying, and for your interview.`) +
-      p('Reply to this email for a few notes from your&nbsp;interviewers.'),
+      i.interviewed === false
+        ? p(`The board picked another applicant for the ${esc(i.term)} ${esc(i.award)}. Thank you for applying.`)
+        : p(`The board picked another applicant for the ${esc(i.term)} ${esc(i.award)}. Thank you for applying, and for your interview.`) +
+          p('Reply to this email for a few notes from your&nbsp;interviewers.'),
     button: { label: 'See other ways BTX can help', href: statusUrl(i) },
     signoff: 'The BTX Foundation board',
   });
 }
 
 export function notPickedText(i: NotPickedEmailInput): string {
+  const body =
+    i.interviewed === false
+      ? [`The board picked another applicant for the ${i.term} ${i.award}. Thank you for applying.`, '']
+      : [`The board picked another applicant for the ${i.term} ${i.award}. Thank you for applying, and for your interview.`, '', 'Reply to this email for a few notes from your interviewers.', ''];
   return [
     `Thank you, ${i.firstName}.`,
     '',
-    `The board picked another applicant for the ${i.term} ${i.award}. Thank you for applying, and for your interview.`,
-    '',
-    'Reply to this email for a few notes from your interviewers.',
-    '',
+    ...body,
     `See other ways BTX can help: ${statusUrl(i)}`,
     '',
     'The BTX Foundation board',

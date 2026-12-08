@@ -77,6 +77,17 @@ describe('decision emails', () => {
     expect(html).not.toMatch(/other award|another award|empowerment|trip/i);
     expect(html).not.toMatch(/Congratulations/);
   });
+  it('the not-picked email keeps the interview wording by default and drops it when she never interviewed', () => {
+    const def = notPickedText(base);
+    expect(def).toContain('Thank you for applying, and for your interview.');
+    expect(def).toContain('Reply to this email for a few notes from your interviewers.');
+    expect(notPickedText({ ...base, interviewed: true })).toBe(def);
+    const none = { ...base, interviewed: false };
+    expect(notPickedText(none)).not.toMatch(/interview/i);
+    expect(notPickedHtml(none)).not.toMatch(/interview/i);
+    expect(notPickedText(none)).toContain('The board picked another applicant for the Fall 2026 Legacy Scholarship. Thank you for applying.');
+    expect(notPickedHtml(none)).toContain('Thank you, Ebony.');
+  });
   it('every journey email uses LinkedIn, never X', () => {
     for (const h of [bookHtml({ ...base, bookBy: 'x' }), wonHtml({ ...base, amount: 'a', photoDue: 'b' }), notPickedHtml(base)]) {
       expect(h).toContain('LinkedIn');

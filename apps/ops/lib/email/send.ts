@@ -279,7 +279,13 @@ export async function sendDecisionEmails(cycleId: string, deps: Deps = {}, opts:
   const cycle = await s.store.cycle(cycleId);
   if (!cycle) return { ok: false, reason: 'no-cycle' };
   if (!cycle.decisions_released_at || new Date(cycle.decisions_released_at) > s.now()) return { ok: false, reason: 'not-released' };
-  const [applicants, awards, logRows] = await Promise.all([s.store.submittedApplicants(cycleId), s.store.awards(cycleId), s.store.claimRows(['won', 'not-picked'], cycleId)]);
+  const [applicants, awards, logRows, booked] = await Promise.all([
+    s.store.submittedApplicants(cycleId),
+    s.store.awards(cycleId),
+    s.store.claimRows(['won', 'not-picked'], cycleId),
+    // Active bookings: an applicant without one never interviewed, so her decline email has no interview wording.
+    s.store.bookedApplicationIds(cycleId),
+  ]);
   const awardByApp = new Map(awards.map((a) => [a.application_id, a]));
   const states = decisionStates(
     applicants.map((a) => a.id),
@@ -339,7 +345,7 @@ export async function sendDecisionEmails(cycleId: string, deps: Deps = {}, opts:
       };
       plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: wonSubject(input), html: wonHtml(input), text: wonText(input) } });
     } else {
-      const input = { firstName: firstName(a), to: a.terpmail, code, term: cycle.term, award: cycle.award_name ?? 'scholarship', origin: s.origin, helpEmail: HELP_EMAIL };
+      const input = { firstName: firstName(a), to: a.terpmail, code, term: cycle.term, award: cycle.award_name ?? 'scholarship', origin: s.origin, helpEmail: HELP_EMAIL, interviewed: booked.has(a.id) };
       plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: notPickedSubject(input), html: notPickedHtml(input), text: notPickedText(input) } });
     }
   }
