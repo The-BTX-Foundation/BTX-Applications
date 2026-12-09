@@ -204,7 +204,7 @@ export function NotPickedStatus(p: Common & { interviewed?: boolean }) {
           <div className={`${d.wl} ${d.nl}`}>
             <h1 className={`${d.h1} ${d.h1n}`}>Thank you, {first}.</h1>
             <p className={`${d.lead} ${d.leadN}`}>
-              The board picked another applicant for the {view.awardName} this time. We appreciate the time you gave your application{interviewed ? ' and your interview' : ''}.
+              The board picked other applicants for the {view.awardName} this time. We appreciate the time you gave your application{interviewed ? ' and your interview' : ''}.
             </p>
             {interviewed && (
               <p className={d.fb}>

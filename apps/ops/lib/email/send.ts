@@ -29,6 +29,7 @@ import {
   bookText,
   emailDay,
   formatMoney,
+  isMainAwardName,
   notPickedHtml,
   notPickedSubject,
   notPickedText,
@@ -43,7 +44,7 @@ import {
   type SendResult,
 } from '@btx/emails';
 import { roleInEmail, type StaffRole, isStaffRole } from '../role';
-import type { ApplicantRow, EmailKind, EmailStore } from './store';
+import type { ApplicantRow, AwardRow, EmailKind, EmailStore } from './store';
 import { bookByDate, bookingClosedOn } from './booking-deadline';
 import { RETRY_MARK, SENT_NO_ID, UNSURE_MARK, decisionStates } from './decision-state';
 
@@ -293,6 +294,12 @@ export async function sendDecisionEmails(cycleId: string, deps: Deps = {}, opts:
     logRows,
     s.now(),
   );
+  // What the longer decision wording needs: how many interviewed, and which awards carry the cycle's own award name.
+  const appliedAward = cycle.award_name ?? 'scholarship';
+  const interviewedCount = applicants.filter((a) => booked.has(a.id)).length;
+  const mainTypeAwards = awards.filter((a) => (a.kind === 'main' ? true : isMainAwardName(a.award_name, appliedAward)));
+  const mainAmount = (a: AwardRow) => a.amount_cents ?? cycle.award_amount_cents;
+  const awardedTwo = mainTypeAwards.length === 2 && mainAmount(mainTypeAwards[0]) === mainAmount(mainTypeAwards[1]);
   const plans: Plan[] = [];
   let left = 0;
   let unsure = 0;
@@ -338,14 +345,19 @@ export async function sendDecisionEmails(cycleId: string, deps: Deps = {}, opts:
         code,
         term: cycle.term,
         award,
+        appliedAward,
         origin: s.origin,
         helpEmail: HELP_EMAIL,
         amount: formatMoney(w.amount_cents ?? cycle.award_amount_cents),
         photoDue: emailDay(cycle.photo_due),
+        interviewedCount,
+        mainType: w.kind === 'main' || isMainAwardName(award, appliedAward),
+        awardedTwo,
+        mainAwardCount: mainTypeAwards.length,
       };
       plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: wonSubject(input), html: wonHtml(input), text: wonText(input) } });
     } else {
-      const input = { firstName: firstName(a), to: a.terpmail, code, term: cycle.term, award: cycle.award_name ?? 'scholarship', origin: s.origin, helpEmail: HELP_EMAIL, interviewed: booked.has(a.id) };
+      const input = { firstName: firstName(a), to: a.terpmail, code, term: cycle.term, award: appliedAward, origin: s.origin, helpEmail: HELP_EMAIL, interviewed: booked.has(a.id), interviewedCount };
       plans.push({ applicant: a, kind, retry, mail: { to: a.terpmail, subject: notPickedSubject(input), html: notPickedHtml(input), text: notPickedText(input) } });
     }
   }

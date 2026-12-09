@@ -196,16 +196,60 @@ describe('sendDecisionEmails', () => {
     expect(rows.map((x) => x.kind).sort()).toEqual(['not-picked', 'not-picked', 'won', 'won']);
   });
 
+  it('picks the winner variant from the data: two Legacy awards (main + extra with the same name), Empower extras, others not picked', async () => {
+    const people = [person('m1', 'Folashade Ade'), person('m2', 'Dana Cole'), person('e1', 'Xavier Reed'), person('e2', 'Zoe Park'), person('n1', 'Jordan Lee'), person('n2', 'Olivia Hunt')];
+    const set: AwardRow[] = [
+      { application_id: 'm1', award_name: 'Legacy Scholarship', amount_cents: 250000, kind: 'main' },
+      { application_id: 'm2', award_name: 'Legacy Scholarship', amount_cents: 250000, kind: 'extra' },
+      { application_id: 'e1', award_name: 'BTX Empower Grant', amount_cents: 50000, kind: 'extra' },
+      { application_id: 'e2', award_name: 'BTX Empower Grant', amount_cents: 50000, kind: 'extra' },
+    ];
+    const { store } = fakeStore({ applicants: people, awards: set, booked: ['m1', 'm2', 'e1', 'e2', 'n1'], cycle: { ...released, award_amount_cents: 250000 } });
+    const send = okSend();
+    await sendDecisionEmails('c1', deps(store, send));
+    const by = Object.fromEntries(send.mock.calls.map((c) => [c[0].to.split('@')[0], c[0]]));
+    for (const k of ['m1', 'm2']) {
+      expect(by[k].text).toContain('Five students interviewed this fall. The board planned one Legacy Scholarship and chose to award two, each for $2,500, to you and one other applicant.');
+      expect(by[k].text).not.toContain('Everyone who interviewed');
+    }
+    for (const k of ['e1', 'e2']) {
+      expect(by[k].subject).toBe('You won the BTX Empower Grant');
+      expect(by[k].text).toContain('Thank you for applying for the Fall 2026 Legacy Scholarship.');
+      expect(by[k].text).toContain('The Legacy Scholarship went to two other applicants, and the board chose you for the BTX Empower Grant.');
+      expect(by[k].text).toContain('$500');
+      expect(by[k].text).toContain('you applied for the Fall 2026 Legacy Scholarship. Application');
+    }
+    expect(by.n1.text).toContain('Five students interviewed this fall, and we had many impressive applicants');
+    expect(by.n1.text).toContain('Applications open again in spring 2027');
+    expect(by.n2.text).not.toMatch(/interview/i);
+    expect(by.n2.html).not.toMatch(/interview/i);
+    expect(by.n2.subject).toBe('Your Legacy Scholarship application');
+  });
+
+  it('with one main award there is no "chose to award two" sentence and an extra award says "another applicant"', async () => {
+    const people = [person('m1', 'Folashade Ade'), person('e1', 'Xavier Reed')];
+    const set: AwardRow[] = [
+      { application_id: 'm1', award_name: 'Legacy Scholarship', amount_cents: 250000, kind: 'main' },
+      { application_id: 'e1', award_name: 'BTX Empower Grant', amount_cents: 50000, kind: 'extra' },
+    ];
+    const { store } = fakeStore({ applicants: people, awards: set, booked: ['m1', 'e1'], cycle: released });
+    const send = okSend();
+    await sendDecisionEmails('c1', deps(store, send));
+    const by = Object.fromEntries(send.mock.calls.map((c) => [c[0].to.split('@')[0], c[0]]));
+    expect(by.m1.text).not.toContain('chose to award two');
+    expect(by.e1.text).toContain('went to another applicant, and the board chose you');
+  });
+
   it('gives the no-interview decline to an applicant without an active booking, and keeps the interview wording for one with a booking', async () => {
     const { store } = fakeStore({ applicants, awards, booked: ['n1'], cycle: released });
     const send = okSend();
     await sendDecisionEmails('c1', deps(store, send));
     const by = Object.fromEntries(send.mock.calls.map((c) => [c[0].to.split('@')[0], c[0]]));
-    expect(by.n1.text).toContain('for your interview');
-    expect(by.n1.html).toContain('interviewers');
+    expect(by.n1.text).toContain('and for interviewing with our board');
+    expect(by.n1.html).toContain('your interviewers will send you a few notes');
     expect(by.n2.text).not.toMatch(/interview/i);
     expect(by.n2.html).not.toMatch(/interview/i);
-    expect(by.n2.text).toContain('Thank you for applying.');
+    expect(by.n2.text).toContain('Thank you for applying for the Fall 2026 Legacy Scholarship. We had many');
     expect(by.w1.html).toContain('Congratulations, Ebony.');
   });
 
