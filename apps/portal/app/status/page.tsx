@@ -51,7 +51,7 @@ export default async function StatusPage({ searchParams }: { searchParams: Promi
   if ((state === 'won' || state === 'won-sent' || state === 'not-picked') && d.award) {
     const common = { accountName: d.fullName, firstName: d.firstName, fullName: d.fullName, view: d.view, award: d.award };
     const links = journeyLinks(d.mock ? (d.demoName ?? '') : null);
-    return state === 'not-picked' ? <NotPickedStatus {...common} /> : <WonStatus {...common} sent={state === 'won-sent'} storyHref={links.story} />;
+    return state === 'not-picked' ? <NotPickedStatus {...common} interviewed={Boolean(d.booking)} /> : <WonStatus {...common} sent={state === 'won-sent'} storyHref={links.story} />;
   }
   if (state === 'won' || state === 'won-sent' || state === 'not-picked') return null;
   return (

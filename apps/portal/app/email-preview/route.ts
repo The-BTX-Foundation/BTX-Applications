@@ -22,8 +22,8 @@ export async function GET(request: Request) {
   };
   let html: string;
   if (which === 'book') html = bookHtml({ ...base, origin, bookBy: longDay(MOCK_VIEW.drawing?.interviewEnd) });
-  else if (which === 'won') html = wonHtml({ ...base, origin, amount: '[amount]', photoDue: '[date]' });
-  else if (which === 'not-picked') html = notPickedHtml({ ...base, origin });
+  else if (which === 'won') html = wonHtml({ ...base, origin, amount: '[amount]', photoDue: '[date]', appliedAward: base.award, interviewedCount: 18, mainType: true, awardedTwo: true, mainAwardCount: 2 });
+  else if (which === 'not-picked') html = notPickedHtml({ ...base, origin, interviewed: true, interviewedCount: 18 });
   else {
     html = confirmationHtml({
       ...base,

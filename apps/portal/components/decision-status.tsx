@@ -191,7 +191,8 @@ export function WonStatus(p: Common & { sent: boolean; storyHref: string }) {
   );
 }
 
-export function NotPickedStatus(p: Common) {
+export function NotPickedStatus(p: Common & { interviewed?: boolean }) {
+  const interviewed = p.interviewed !== false;
   const { view, award } = p;
   const first = <Name>{p.firstName}</Name>;
   const share = `mailto:?subject=${encodeURIComponent(`The ${view.awardName ?? 'scholarship'}`)}&body=${encodeURIComponent('Applications for the BTX Foundation scholarship: https://thebtxfoundation.org')}`;
@@ -203,12 +204,14 @@ export function NotPickedStatus(p: Common) {
           <div className={`${d.wl} ${d.nl}`}>
             <h1 className={`${d.h1} ${d.h1n}`}>Thank you, {first}.</h1>
             <p className={`${d.lead} ${d.leadN}`}>
-              The board picked another applicant for the {view.awardName} this time. We appreciate the time you gave your application and your interview.
+              The board picked other applicants for the {view.awardName} this time. We appreciate the time you gave your application{interviewed ? ' and your interview' : ''}.
             </p>
-            <p className={d.fb}>
-              <Icon name="mail" />
-              <span>Want to know how your interview went? Reply to your decision email and your interviewers will send a few notes.</span>
-            </p>
+            {interviewed && (
+              <p className={d.fb}>
+                <Icon name="mail" />
+                <span>Want to know how your interview went? Reply to your decision email and your interviewers will send a few notes.</span>
+              </p>
+            )}
             <p className={`${d.label} ${d.shN}`}>Other ways BTX can help</p>
             <div className={d.ops}>
               <div className={d.op}>

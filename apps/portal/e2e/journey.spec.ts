@@ -169,9 +169,11 @@ test('the three emails preview in mock mode', async ({ request }) => {
   expect(book).toContain('Interview times are open.');
   expect(book).toContain('/status/schedule');
   const won = await (await request.get('/email-preview?email=won')).text();
-  expect(won).toContain('Congratulations, Ebony.');
+  expect(won).toContain('Dear Ebony,');
+  expect(won).toContain('Award Name:');
   const not = await (await request.get('/email-preview?email=not-picked')).text();
-  expect(not).toContain('Thank you, Ebony.');
+  expect(not).toContain('Dear Ebony,');
+  expect(not).toContain('we are not able to award you');
   expect(not.toLowerCase()).not.toMatch(/other award|another award/);
 });
 
