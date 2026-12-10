@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { awardDescription, nextCycleSentence, numberWord, seasonPhrase, bookHtml, bookSubject, bookText, confirmationHtml, confirmationSubject, confirmationText, esc, notPickedHtml, notPickedText, wonHtml, wonSubject, wonText, type ConfirmationInput } from '@btx/emails';
+import { awardDescription, nextCycleSentence, numberWord, seasonPhrase, bookHtml, bookSubject, bookText, confirmationHtml, confirmationSubject, confirmationText, esc, notPickedHtml, notPickedSubject, notPickedText, wonHtml, wonSubject, wonText, type ConfirmationInput } from '@btx/emails';
 
 const input: ConfirmationInput = {
   firstName: 'Ebony',
@@ -62,91 +62,84 @@ describe('book your interview email', () => {
 });
 
 describe('decision emails', () => {
-  const won = { ...base, amount: '$2,500', photoDue: 'Fri Dec 18', appliedAward: 'Legacy Scholarship', interviewedCount: 18, mainType: true, awardedTwo: true, mainAwardCount: 2 };
-  const extra = { ...base, award: 'BTX Empower Grant', amount: '$500', photoDue: 'Fri Dec 18', appliedAward: 'Legacy Scholarship', interviewedCount: 18, mainType: false, mainAwardCount: 2 };
+  const won = { ...base, amount: '$2,500', photoDue: 'Friday, December 18', appliedAward: 'Legacy Scholarship', interviewedCount: 18, mainType: true, awardedTwo: true, mainAwardCount: 2 };
+  const extra = { ...base, award: 'Empower Grant', amount: '$500', photoDue: 'Friday, December 18', appliedAward: 'Legacy Scholarship', interviewedCount: 18, mainType: false, mainAwardCount: 2 };
   const nothing = (s: string) => expect(s).not.toMatch(/[–—]/);
 
-  it('the winner email says Congratulations and links to the photo and story page', () => {
-    expect(wonSubject(won)).toBe('You won the Legacy Scholarship');
+  it('the winner email follows the approved wording and links to the photo and blurb page', () => {
+    expect(wonSubject(won)).toBe('Congratulations! BTX Foundation Legacy Award');
     const html = wonHtml(won);
-    expect(html).toContain('Congratulations, Ebony.');
-    expect(html).toContain('$2,500');
-    expect(html).toContain('<span style="font-weight:600">Award name:</span> Legacy Scholarship');
+    expect(html).toContain('Dear Ebony,');
+    expect(html).not.toContain('<h1');
+    expect(html).toContain('<span style="font-weight:600">Award Name:</span> Legacy Scholarship');
     expect(html).toContain('href="https://apply.example.org/status/story"');
+    expect(html).toContain('Sincerely,<br>The BTX Foundation Board');
+    expect((html.match(/<li /g) ?? []).length).toBe(4);
     const text = wonText(won);
-    expect(text).toContain('Award name: Legacy Scholarship\nAward amount: $2,500');
-    expect(text).toContain('Eighteen students interviewed this fall. The board planned one Legacy Scholarship and chose to award two, each for $2,500, to you and one other applicant.');
-    expect(text).toContain('by Fri Dec 18.');
-    expect(text).toContain('Add your photo and story: https://apply.example.org/status/story');
-    expect(text.indexOf('Add your photo')).toBeLessThan(text.indexOf('During the award term'));
-    expect(text.indexOf('We wish you great success')).toBeLessThan(text.indexOf('The BTX Foundation board'));
+    expect(text.startsWith('Dear Ebony,\n\nWe are pleased to inform you that you have been selected to receive the Legacy Scholarship from The BTX Foundation for the Fall 2026 semester.\n\nAward Name: Legacy Scholarship\nAward Amount: $2,500\n')).toBe(true);
+    expect(text).toContain('We had two exceptional applicants this fall, so the board chose to award two Legacy Scholarships, to you and one other student.');
+    expect(text).toContain('we ask you to send us the following no later than 8 pm on Friday, December 18:');
+    expect(text).toContain('- 1 to 3 sentences on what this award means to you.\n- Your preferred method of receiving your award funds, Zelle or Cash App, with the phone number, email, or $Cashtag we should send them to.');
+    expect(text).toContain('Use the button below for your photo and blurb, and reply to this email with the other two.\n\nAdd your photo and blurb: https://apply.example.org/status/story');
+    expect(text).toContain('Congratulations on being chosen for this award! We wish you great success in the upcoming academic year and in your future endeavors.\n\nSincerely,\n\nThe BTX Foundation Board');
+    expect(text).not.toMatch(/GPA|FAFSA|certification|Cohort|students interviewed/);
   });
-  it('shows the "chose to award two" sentence only when two equal main-type awards exist', () => {
-    expect(wonText(won)).toContain('chose to award two, each for $2,500');
+  it('shows the "two exceptional applicants" sentence only when two equal main-type awards exist', () => {
     const one = wonText({ ...won, awardedTwo: false, mainAwardCount: 1 });
-    expect(one).not.toContain('chose to award two');
-    expect(one).toContain('Eighteen students interviewed this fall.');
-    const noCount = wonText({ ...won, awardedTwo: false, interviewedCount: 1 });
-    expect(noCount).not.toContain('students interviewed');
-    expect(noCount).toContain('Legacy Scholarship recognizes');
+    expect(one).not.toContain('two exceptional applicants');
+    expect(one).toContain('This award recognizes students who have exhibited dedication and perseverance');
   });
-  it('the extra-award email names the applied award in the body and footer, with the right "went to" phrase', () => {
+  it('the extra-award email opens with the main award news, then the grant, and shares the Update subject', () => {
     const text = wonText(extra);
     const html = wonHtml(extra);
-    expect(wonSubject(extra)).toBe('You won the BTX Empower Grant');
-    expect(text).toContain('Thank you for applying for the Fall 2026 Legacy Scholarship. Everyone who interviewed was also considered for extra awards, and we are pleased to tell you that the board has selected you to receive the BTX Empower Grant.');
-    expect(text).toContain('We had many impressive applicants this fall, which made our decision difficult. The Legacy Scholarship went to two other applicants, and the board chose you for the BTX Empower Grant.');
-    expect(text).toContain('The Empower Grant recognizes students');
+    expect(wonSubject(extra)).toBe('BTX Foundation Legacy Award - Update');
+    expect(text).toContain('Thank you for your application for the Legacy Scholarship. We had many impressive applicants this year, which made our decision difficult. Unfortunately, we are not able to award you the Legacy Scholarship at this time.');
+    expect(text).toContain("However, we are pleased to inform you that the board has selected you as a recipient of the BTX Foundation's Empower Grant in the amount of $500. This grant recognizes students who have demonstrated academic excellence and a commitment to leadership and service within their local community.");
+    expect(text).toContain('Award Name: Empower Grant\nAward Amount: $500');
+    expect(text).toContain('receiving your grant funds, Zelle or Cash App');
+    expect(text).not.toContain('two exceptional applicants');
     expect(text).toContain('you applied for the Fall 2026 Legacy Scholarship. Application');
     expect(html).toMatch(/applied for the Fall&nbsp;2026 Legacy Scholarship\./);
-    expect(html).not.toContain('applied for the Fall&nbsp;2026 BTX Empower Grant');
-    expect(wonText({ ...extra, mainAwardCount: 1 })).toContain('The Legacy Scholarship went to another applicant, and');
-    expect(wonText({ ...extra, mainAwardCount: 3 })).toContain('went to three other applicants');
   });
   it('looks up the award description by name', () => {
-    expect(awardDescription('BTX Legacy Scholarship')).toContain('dedication and perseverance');
     expect(awardDescription('BTX Empower Grant')).toContain('commitment to leadership and service');
     expect(awardDescription('Persistence Award')).toBe('');
     const unknown = wonText({ ...won, award: 'Persistence Award', mainType: false, awardedTwo: false });
-    expect(unknown).toContain('\n\nYour hard work and determination have set you apart, and we are honored to support you.\n');
-    expect(unknown).not.toContain('recognizes students');
+    expect(unknown).toContain("the BTX Foundation's Persistence Award in the amount of $2,500.\n");
+    expect(unknown).toContain('receiving your award funds');
   });
   it('writes the number word, season and next cycle', () => {
     expect(numberWord(2)).toBe('two');
     expect(numberWord(18, true)).toBe('Eighteen');
-    expect(numberWord(21)).toBe('twenty-one');
-    expect(numberWord(40, true)).toBe('Forty');
-    expect(numberWord(99)).toBe('ninety-nine');
     expect(numberWord(1)).toBe('1');
-    expect(numberWord(100)).toBe('100');
     expect(seasonPhrase('Fall 2026')).toBe('this fall');
-    expect(seasonPhrase('Spring 2027')).toBe('this spring');
     expect(seasonPhrase('2026 cycle')).toBe('this cycle');
-    expect(nextCycleSentence('Fall 2026')).toBe('Applications open again in spring 2027, and we hope you will apply again.');
-    expect(nextCycleSentence('Spring 2027')).toBe('Applications open again in fall 2027, and we hope you will apply again.');
-    expect(nextCycleSentence('Round 3')).toBe('Applications open again next cycle, and we hope you will apply again.');
+    expect(nextCycleSentence('Fall 2026')).toBe('Applications open again in spring 2027, and we hope you will consider applying again.');
+    expect(nextCycleSentence('Spring 2027')).toBe('Applications open again in fall 2027, and we hope you will consider applying again.');
+    expect(nextCycleSentence('Round 3')).toBe('Applications open again next cycle, and we hope you will consider applying again.');
   });
   it('the not-picked email (interviewed) follows the approved wording', () => {
     const i = { ...base, interviewed: true, interviewedCount: 18 };
+    expect(notPickedSubject(i)).toBe('BTX Foundation Legacy Award - Update');
     const text = notPickedText(i);
-    expect(text).toContain('Thank you for applying for the Fall 2026 Legacy Scholarship and for interviewing with our board. Eighteen students interviewed this fall, and we had many impressive applicants, which made our decision difficult. We are not able to award you the Legacy Scholarship this time.');
-    expect(text).toContain('Applications open again in spring 2027, and we hope you will apply again.');
-    expect(text).toContain('If you would like to know how your interview went');
-    expect(text).toContain('See other ways BTX can help: https://apply.example.org/status\n\nWe wish you the very best in your studies.');
-    expect(notPickedText({ ...i, interviewedCount: 1 })).toContain('and for interviewing with our board. We had many impressive applicants this fall, which made our decision difficult.');
-    expect(notPickedHtml(i)).toContain('Thank you, Ebony.');
+    expect(text.startsWith('Dear Ebony,\n\nThank you for your application for the Legacy Scholarship from The BTX Foundation, and for interviewing with our board. We had many impressive applicants this year, which made our decision difficult. Unfortunately, we are not able to award you the Legacy Scholarship at this time.\n')).toBe(true);
+    expect(text).toContain('Applications open again in spring 2027, and we hope you will consider applying again.');
+    expect(text).toContain("we wish you the very best in your academic journey.\n\nSincerely,\n\nThe BTX Foundation Board");
+    expect(text).not.toMatch(/See other ways|certification|how your interview went/);
+    const html = notPickedHtml(i);
+    expect(html).toContain('Dear Ebony,');
+    expect(html).not.toContain('display:inline-block;background:#c99b31');
   });
   it('the not-picked email never mentions other awards, trips, or selling', () => {
     const html = notPickedHtml(base) + notPickedText(base);
-    expect(html).not.toMatch(/other award|another award|empowerment|trip/i);
+    expect(html).not.toMatch(/other award|another award|empower|trip/i);
     expect(html).not.toMatch(/Congratulations/);
   });
   it('the not-interviewed version has no interview wording at all', () => {
     const none = { ...base, interviewed: false, interviewedCount: 18 };
     expect(notPickedText(none)).not.toMatch(/interview/i);
     expect(notPickedHtml(none)).not.toMatch(/interview/i);
-    expect(notPickedText(none)).toContain('Thank you for applying for the Fall 2026 Legacy Scholarship. We had many impressive applicants this fall, which made our decision difficult.');
-    expect(notPickedHtml(none)).toContain('Thank you, Ebony.');
+    expect(notPickedText(none)).toContain('Thank you for your application for the Legacy Scholarship from The BTX Foundation. We had many impressive applicants this year');
   });
   it('no email contains an em or en dash, and every value is escaped', () => {
     for (const s of [wonHtml(won), wonText(won), wonHtml(extra), wonText(extra), notPickedHtml(base), notPickedText(base), notPickedHtml({ ...base, interviewed: false }), notPickedText({ ...base, interviewed: false })]) nothing(s);

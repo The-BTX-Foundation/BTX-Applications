@@ -14,3 +14,10 @@ export function emailDay(isoDate: string | null | undefined): string {
   const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
   return new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' }).format(new Date(Date.UTC(y, m - 1, d))).replace(',', '');
 }
+
+// "2026-12-18" -> "Friday, December 18"; empty -> "[date]".
+export function emailLongDay(isoDate: string | null | undefined): string {
+  if (!isoDate) return PLACEHOLDER.date;
+  const [y, m, d] = isoDate.slice(0, 10).split('-').map(Number);
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' }).format(new Date(Date.UTC(y, m - 1, d)));
+}
